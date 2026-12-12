@@ -1,0 +1,55 @@
+# Recompiler config for Rayman 3: Hoodlum Havoc, GameCube.
+# Verified against main.dol sha1 b9d58c24b5f17d0d96e56dc278cca6b6057397b1
+# (5-language build, likely Europe/GRHP41). Other builds need their own addresses.
+#
+# Nothing here comes from the game. Fill the [hle] and [hooks] sections by
+# running, on YOUR main.dol:
+#
+#   python3 tools/find_os_symbols.py main.dol
+#
+# and pasting its output below. Then add entries to [functions] / [jumptables]
+# when the recompiler report (gen/report.txt) or the runtime asks for them.
+
+[recomp]
+funcs_per_file = 300
+# sha1 = "..."        # optional: refuse any other main.dol
+
+[functions]
+# Functions reached only through computed pointers the analyser cannot see.
+# The runtime names the address when it hits one ("unresolved call to ...").
+extra = []
+# Addresses wrongly taken as function starts (data that looks like code).
+not_functions = []
+
+[jumptables]
+# "0xBCTR_ADDRESS" = [0xTARGET, ...] for switch tables the analyser misses.
+
+[hle]
+# OSSaveContext address(es), from find_os_symbols.py
+savepoints = [0x800C0900]
+
+[hooks]
+# OSLoadContext address = "hle_OSLoadContext", from find_os_symbols.py
+0x800C0980 = "hle_OSLoadContext"
+# Optional speed-ups, also from find_os_symbols.py: the C library's byte copy
+# and fill, replaced by host versions.
+0x800031EC = "hle_memmove@abi"
+0x80003130 = "hle_fill_mem@abi"
+# REL module loading (vid_dll.rel), from find_os_symbols.py; prepare_game.py
+# also adds the [[rel]] entry for the module.
+0x800C20E8 = "hle_OSLink@orig"
+0x800C257C = "hle_OSUnlink@orig"
+
+[speedups]
+# Only for this exact build (main.dol above, vid_dll.rel below at its usual
+# address); prepare_game.py copies them into game.toml when both match.
+# The film player's colour conversion, replaced by a host version
+# (runtime/src/gc/hle_vid.c; it reads the module's own tables).
+rel_sha1 = "f57fb42353088c91d60650488f7289c65af06e67"
+rel_base = 0x817EF300
+# The decoder's motion compensation (one call per 4x4 block) and the loop that
+# calls it for every block of a picture: host versions too.
+hooks = { "0x817F0818" = "hle_vid_yuv2rgba@orig", "0x801EF300" = "hle_vid_mc_copy@abi", "0x801EF39C" = "hle_vid_mc_h@abi", "0x801EF538" = "hle_vid_mc_v@abi", "0x801EF6E4" = "hle_vid_mc_hv@abi", "0x801EF214" = "hle_vid_mc_blocks@abi" }
+# The film decoder's functions only touch main RAM (R3V_MMIO_CENSUS): their
+# loads and stores skip the hardware-register test.
+unchecked = [[0x801EDB00, 0x801F1820]]

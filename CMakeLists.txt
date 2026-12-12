@@ -1,0 +1,156 @@
+# r3vita: Rayman 3 (GameCube) static recompilation runtime.
+#
+# Desktop:  cmake -B build -DR3V_GEN=/path/to/gen
+# PS Vita:  cmake -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake -DR3V_GEN=/path/to/gen
+#
+# R3V_GEN is the directory written by tools/gekkorecomp from YOUR main.dol.
+# The generated code is derived from the game and must not be distributed.
+cmake_minimum_required(VERSION 3.16)
+
+if(DEFINED ENV{VITASDK} AND NOT CMAKE_TOOLCHAIN_FILE AND R3V_VITA)
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain")
+endif()
+
+project(r3vita C)
+
+set(R3V_GEN "" CACHE PATH "Directory of recompiled code from gekkorecomp")
+set(R3V_TITLE "Rayman 3 Vita" CACHE STRING "LiveArea title")
+set(R3V_LIVEAREA_DIR "" CACHE PATH "Folder with your own icon0.png (128x128), bg.png (840x500), startup.png (280x158) and optionally pic0.png (960x544), 8-bit indexed PNGs; empty: the project's own pictures")
+set(R3V_TITLEID "RAYM30001" CACHE STRING "Vita title ID")
+set(R3V_BUNDLE_DISC "" CACHE FILEPATH "Self-test only: disc image to embed as app0:disc.iso (never game data)")
+if(NOT R3V_GEN)
+  message(FATAL_ERROR "Set -DR3V_GEN=<dir> to the output of: python3 -m gekkorecomp.recomp main.dol <dir> --config config/GRHP41.toml")
+endif()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+file(GLOB R3V_GEN_SOURCES "${R3V_GEN}/*.c")
+set(R3V_RUNTIME
+  runtime/src/cpu.c
+  runtime/src/gc/hw.c
+  runtime/src/gc/ax.c
+  runtime/src/gc/hle_mem.c
+  runtime/src/gc/hle_vid.c
+  runtime/src/gc/boot.c
+  runtime/src/gc/gx.c
+  runtime/src/gc/threads.c
+  runtime/src/gc/rel.c)
+
+# generated code is large: build it with lighter optimisation and no warnings
+add_library(r3v_gen STATIC ${R3V_GEN_SOURCES})
+target_include_directories(r3v_gen PUBLIC runtime/include ${R3V_GEN})
+target_compile_options(r3v_gen PRIVATE -O2 -w -fno-strict-aliasing)
+
+add_library(r3v_runtime STATIC ${R3V_RUNTIME})
+target_include_directories(r3v_runtime PUBLIC runtime/include)
+target_compile_options(r3v_runtime PRIVATE -O2 -Wall -Wno-unused-label -Wno-unused-function)
+
+# Plain float conversions instead of bit-exact PowerPC ones (gekko.h): on by
+# default on the Vita, where the exact forms cost a VFP<->integer round trip each
+if(VITA)
+  set(R3V_FAST_FP_DEFAULT ON)
+else()
+  set(R3V_FAST_FP_DEFAULT OFF)
+endif()
+option(R3V_FAST_FP "Fast (not bit-exact) floating-point conversions" ${R3V_FAST_FP_DEFAULT})
+if(R3V_FAST_FP)
+  target_compile_definitions(r3v_gen PRIVATE GK_FAST_FP)
+  target_compile_definitions(r3v_runtime PRIVATE GK_FAST_FP)
+endif()
+
+# GPU renderer (OpenGL ES 2): vitaGL on the Vita, EGL/GLESv2 (Mesa) on desktop
+option(R3V_GL "Build the OpenGL ES 2 renderer" ON)
+set(R3V_GL_LIBS "")
+if(R3V_GL AND VITA)
+  target_compile_definitions(r3v_runtime PRIVATE R3V_HAVE_GL)
+  set(R3V_GL_LIBS vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub SceKernelDmacMgr_stub
+      SceGxm_stub SceDisplay_stub SceAppMgr_stub SceCommonDialog_stub SceIme_stub SceLibKernel_stub
+      SceKernelModulemgr_stub SceSysmodule_stub SceRazorCapture_stub_weak SceRazorHud_stub_weak stdc++ supc++)
+elseif(R3V_GL)
+  find_library(R3V_EGL_LIB EGL)
+  find_library(R3V_GLES2_LIB GLESv2)
+  find_path(R3V_EGL_INC EGL/egl.h)
+  find_path(R3V_GLES2_INC GLES2/gl2.h)
+  if(R3V_EGL_LIB AND R3V_GLES2_LIB AND R3V_EGL_INC AND R3V_GLES2_INC)
+    target_compile_definitions(r3v_runtime PRIVATE R3V_HAVE_GL)
+    set(R3V_GL_LIBS ${R3V_GLES2_LIB})
+    message(STATUS "r3vita: GPU renderer (GLES2) enabled")
+  else()
+    message(STATUS "r3vita: EGL/GLESv2 not found, software renderer only")
+  endif()
+endif()
+
+if(VITA)
+  include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+  set(VITA_APP_NAME "${R3V_TITLE}")
+  set(VITA_TITLEID "${R3V_TITLEID}")
+  set(VITA_VERSION "00.10")
+  add_executable(r3vita platform/vita/host_vita.c platform/audio_out.c)
+  if(R3V_GL)
+    target_compile_definitions(r3vita PRIVATE R3V_HAVE_GL)
+  endif()
+  target_link_libraries(r3vita r3v_runtime r3v_gen r3v_runtime ${R3V_GL_LIBS} m
+    SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub ScePower_stub SceSysmodule_stub SceShellSvc_stub)
+  target_compile_options(r3vita PRIVATE -O2 -Wall)
+  # The code is far bigger than a Thumb branch reaches (16 MB), so ld adds long-branch
+  # veneers; they must not hold absolute addresses, which have no relocation and break
+  # as soon as the module is loaded elsewhere (VitaSDK's ld does this by default).
+  target_link_options(r3vita PRIVATE -Wl,--pic-veneer -Wl,--no-merge-exidx-entries)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_custom_command(TARGET r3vita POST_BUILD
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_vita_elf.py $<TARGET_FILE:r3vita>
+      COMMENT "Checking the Vita ELF for absolute veneers")
+  endif()
+  vita_create_self(eboot.bin r3vita UNSAFE)
+  set(R3V_EXTRA_FILES "")
+  if(R3V_BUNDLE_DISC)
+    set(R3V_EXTRA_FILES FILE ${R3V_BUNDLE_DISC} disc.iso)
+  endif()
+  # LiveArea pictures: the project's own, or the ones in R3V_LIVEAREA_DIR
+  set(R3V_ART_ICON ${CMAKE_SOURCE_DIR}/platform/vita/sce_sys/icon0.png)
+  set(R3V_ART_BG ${CMAKE_SOURCE_DIR}/platform/vita/sce_sys/livearea/contents/bg.png)
+  set(R3V_ART_START ${CMAKE_SOURCE_DIR}/platform/vita/sce_sys/livearea/contents/startup.png)
+  set(R3V_ART_FILES "")
+  if(R3V_LIVEAREA_DIR)
+    foreach(f icon0 bg startup)
+      if(NOT EXISTS ${R3V_LIVEAREA_DIR}/${f}.png)
+        message(FATAL_ERROR "R3V_LIVEAREA_DIR: ${R3V_LIVEAREA_DIR}/${f}.png is missing")
+      endif()
+    endforeach()
+    set(R3V_ART_ICON ${R3V_LIVEAREA_DIR}/icon0.png)
+    set(R3V_ART_BG ${R3V_LIVEAREA_DIR}/bg.png)
+    set(R3V_ART_START ${R3V_LIVEAREA_DIR}/startup.png)
+    if(EXISTS ${R3V_LIVEAREA_DIR}/pic0.png)
+      list(APPEND R3V_ART_FILES FILE ${R3V_LIVEAREA_DIR}/pic0.png sce_sys/pic0.png)
+    endif()
+    message(STATUS "r3vita: LiveArea pictures from ${R3V_LIVEAREA_DIR}")
+  endif()
+  list(APPEND R3V_ART_FILES FILE ${R3V_ART_ICON} sce_sys/icon0.png
+    FILE ${R3V_ART_BG} sce_sys/livearea/contents/bg.png
+    FILE ${R3V_ART_START} sce_sys/livearea/contents/startup.png)
+  vita_create_vpk(r3vita.vpk ${VITA_TITLEID} eboot.bin
+    VERSION ${VITA_VERSION}
+    NAME ${VITA_APP_NAME}
+    ${R3V_EXTRA_FILES}
+    ${R3V_ART_FILES}
+    FILE platform/vita/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml)
+else()
+  find_package(Threads REQUIRED)
+  add_executable(r3vita_headless platform/headless/host_headless.c platform/posix_common.c)
+  target_link_libraries(r3vita_headless r3v_runtime r3v_gen r3v_runtime m Threads::Threads)
+  if(R3V_GL_LIBS)
+    target_compile_definitions(r3vita_headless PRIVATE R3V_HAVE_EGL)
+    target_link_libraries(r3vita_headless ${R3V_GL_LIBS} ${R3V_EGL_LIB})
+  endif()
+  find_package(SDL2 QUIET)
+  if(SDL2_FOUND)
+    add_executable(r3vita platform/sdl/host_sdl.c platform/posix_common.c)
+    target_include_directories(r3vita PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(r3vita r3v_runtime r3v_gen r3v_runtime m Threads::Threads ${SDL2_LIBRARIES} ${R3V_GL_LIBS})
+  endif()
+endif()

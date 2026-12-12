@@ -1,0 +1,947 @@
+# Bring-up log: Rayman 3 (GameCube) on r3vita
+
+Input: `main.dol`, SHA-1 `b9d58c24b5f17d0d96e56dc278cca6b6057397b1`. Built with
+Metrowerks CodeWarrior. It has 5 language files (English/French/German/Spanish/Italian),
+so it is likely the European build `GRHP41`. Text is 2 MB at `0x80003100`–`0x801F4140`
+and the entry point is `0x80005308`.
+
+## Recompilation
+
+- `find_os_symbols.py` found exactly one candidate each:
+  `OSSaveContext` = `0x800C0900`, `OSLoadContext` = `0x800C0980`.
+  Both match the documented context layout (in `config/GRHP41.toml`).
+- Result: **8,280 functions, 150 switch tables (all sizes exact), 0 warnings,
+  0 invalid instructions in reachable code**, in about 6 s. The C output is 43 MB.
+- Analyzer fixes this game exposed (all general, covered by the tests):
+  - linker copy/clear tables after the startup code were taken as functions →
+    starts guessed only from pointers are dropped if their code hits an invalid word
+  - a switch whose index and index×4 live in different registers → the bounds
+    check guarding the table load sets the table size
+- Desktop build: the whole game compiles with 0 errors (about 7 min on 2 cores).
+  Vita build: a 20 MB ARM eboot, 0 warnings, packs into a VPK.
+
+## Boot progress (headless, test disc with your DOL and an empty file table)
+
+Reached, in order:
+1. CPU/OS init, interrupt controller, memory interface, BAT setup (real-mode `rfi` call)
+2. EXI: real-time clock and settings memory read
+3. Audio: `__OSInitAudioSystem` handshake, ARAM size probe
+4. SI: controller detected (standard-controller ID)
+5. Disc drive init (inquiry command)
+6. Video init and reconfigure; retrace interrupts at 60 Hz
+7. DSP audio microcode upload via the ROM loader protocol; the microcode reports
+   "running" and the game sends its first audio command list
+8. GPU: command stream decoded, draw-done and token interrupts, EFB copies
+9. **The game draws its own "LICENSED BY NINTENDO" screen** and keeps presenting
+   frames (640×448)
+
+Runtime bugs found and fixed on the way:
+- DSP control register hid the halt bit, breaking the SDK's read-modify-write;
+  the hello message must come when the DSP is un-halted, not at reset
+- `rfi` to a physical address (code run with the MMU off), and `rfi` back to the
+  return address (a return that also changes MSR)
+- the context-switch replacement must clear the context's "saved by exception"
+  flag, as the real routine does
+- the disc-drive inquiry must leave the remaining-length register at 0, or the SDK retries
+- switching threads from inside an interrupt handler abandoned host frames without
+  resetting the exception nesting level; after 8 such switches every further
+  interrupt on that thread was silently dropped
+- GPU token and draw-done interrupts raised in the same instant: one handler
+  acknowledged both; on hardware they never overlap, so they are now serialised
+- DSP microcode boot protocol: kept the top bit of each mail, and stayed silent
+  during upload
+- ARAM addresses wrap at 16 MB (what the SDK's size probe relies on)
+
+## Where it stops: missing disc files (diagnosed 2026-11-15)
+
+The loader thread (`f_80035934`, which references `%sBIN/fix.lvl`) runs the licence
+screen (`f_8003BDCC`). Under it, the sound engine (`f_8018800C`) loads
+`/DRIVERS/THEMEPROG.HXG`:
+
+1. `f_80197568` looks the path up in the disc's file table (`f_800B11DC`, returns
+   -1 when absent). On success it opens the file, allocates a buffer and fills an
+   in-memory file object at `0x805D643C` (+60 entry number, +64 size, +68 position).
+2. On the test disc the lookup fails, so the object stays "not open" (+60 = -1).
+   `f_8018800C` does not check the result.
+3. The parser `f_801CAC50` opens the "file" (the game's `fopen` at `0x80197664` is
+   a stub returning that same object) and reads header words. Each read returns
+   0 bytes (the object isn't open), so its variables keep the `0xCD` fill of
+   Ubisoft's allocator.
+4. A header count of `0xCDCDCDCD` × 52 bytes gives an allocation request of
+   `0xCDCDCDA4`, which fails: `f_8006CE94` prints `ERROR: failed to alloc memory`
+   and halts.
+
+An earlier version of this log blamed a runtime inaccuracy (the heap had room
+left). That was wrong: the request size itself was garbage. **The next step needs
+the full disc image.** With it, this lookup succeeds and loading continues
+(`fix.lvl`, textures, sound banks).
+
+Frame pacing checked: the licence screen runs at a steady ~30 fps (every other
+retrace).
+
+## Since then (no disc needed)
+
+- `scripts/build_game.sh disc.iso`: one command from disc image to all builds
+  plus a headless smoke test (`tools/prepare_game.py` extracts `main.dol` and
+  writes the config)
+- `R3V_PAD_SCRIPT`: scripted controller input for headless runs, to get through menus
+- memory card emulation (slot A, 512 KB image `MemoryCardA.raw` next to the saves).
+  Tested at the protocol level by `tests/gccard`. The game sees the card at boot
+  but hasn't sent card commands yet.
+
+## With the full disc (from 2026-11-30)
+
+Disc: GRHP41, 811 files. Reached, in order, by headless runs with scripted input:
+
+1. Licence, Ubisoft and Dolby logos, language selection (A accepted once the SI
+   raised its polling interrupts).
+2. Memory card check, then the intro trailer (video).
+3. Title screen ("Press START") with its real-time 3D background, and the attract
+   video when left idle.
+4. Main menu (New / Load / Options / Album), save-file name entry, "save to
+   memory card?", **Save Successful**.
+
+Fixed on the way:
+- **SRAM layout**: language and flags were at the wrong offsets, and the flash ID
+  checksums were 0. The card library checks those when it finds an unlocked card
+  and reported the card as damaged.
+- **Memory card format**: a new card image is now formatted exactly as
+  `CARDFormat` does it (header, two directories, two block maps with valid
+  checksums), as Dolphin does.
+- **REL module**: videos are decoded by `vid_dll.rel`, code the game loads and
+  links at run time (`OSLink`). The recompiler now links each REL at a fixed
+  address (`[[rel]]` in the config, found and placed by `prepare_game.py`) and
+  recompiles it with the DOL. The runtime hooks `OSLink`/`OSUnlink`
+  (found by `find_os_symbols.py`), copies the module to that address and runs
+  the game's own `OSLink` there, so the relocated module in memory is
+  byte-identical to what was recompiled. The arena is lowered to keep the heap
+  out of that area.
+- **What is on screen**: frames were presented on every EFB→XFB copy. The video
+  player copies twice per frame, the second time a cleared EFB, so only black was
+  shown. Now the frame the VI points at is presented. Copied frames keep a host
+  RGBA copy (no YUYV conversion), and frames drawn into the XFB by the CPU are
+  detected and converted.
+- **Display lists**: commands written while the CPU FIFO is not the GPU FIFO
+  (`GXBeginDisplayList`) were executed immediately. That desynchronised the
+  command parser and the game waited forever on a draw sync token. They now only
+  go to memory, to be run when the list is called.
+- **GX command buffer** grows for large primitives drawn straight through the FIFO.
+- **Thread re-creation**: the game creates threads again on the same `OSThread`
+  structures (the video player does this on every video). Resume records are now
+  consumed when used, and a record whose context was rewritten by
+  `OSCreateThread` is dropped. Host threads of exited guest threads are reused.
+  Before, the second video resumed a dead thread's stale frame and corrupted the
+  heap.
+- **EXI interrupt line**: computed from all channels' status and mask bits. An
+  acknowledgement of a transfer interrupt used to drop the card's "erase
+  finished" interrupt, so saving failed.
+
+Then, scripted further: "Save Successful" → opening video → story scene → **the first
+level (The Fairy Council), running in-engine** with the HUD and tutorial text; Start
+opens the in-game pause menu.
+
+## Speed and the GPU renderer
+
+Profiling the first level (`tools/sample_profile.sh`) with the software renderer: about
+90% of the time was spent rasterising triangles, and the game's own code was a small
+share. So the next step was a GPU renderer (`runtime/src/gc/gx_gl.inc`, OpenGL ES 2):
+
+- The CPU still decodes the command stream and transforms and lights vertices. The
+  GPU rasterises into an EFB framebuffer object and runs each TEV configuration as a
+  generated fragment shader (cached by configuration). It also does alpha test, fog,
+  depth and blending.
+- Consecutive primitives are batched into one draw until a BP register changes.
+- EFB copies to texture stay on the GPU, keyed by their destination address. Copies to
+  the XFB become textures and are presented through the same VI logic as before.
+- Desktop (Mesa, offscreen EGL): boot to the first level in 83 s instead of about
+  280 s, and the game waits for the next retrace about a third of the time in the
+  level, so desktop now runs at full speed.
+- On the Vita it runs through vitaGL, which compiles the shaders on the console with
+  `libshacccg.suprx` and caches them in `ux0:data/r3vita/shader_cache/`.
+
+## First run on hardware (2026-11-30)
+
+The first VPK crashed before `main` and left no log. Its core dump, parsed with
+vita-parse-core, showed `_start` calling `memset` through a linker veneer. The module
+had been loaded 0x49000 bytes above its link address. The veneer held `memset`'s
+absolute link-time address with no relocation, so the jump landed inside an unrelated
+function (`glMatrixRotated`), which wrote through a null pointer.
+
+The code is about 20 MB, more than a Thumb branch reaches (16 MB), so ld inserts
+long-branch veneers: 277 of them, all broken the same way. VitaSDK's binutils makes
+veneers position-independent by default. The stock binutils used here needs
+`--pic-veneer` (now set in CMake for the Vita target, and in the toolchain wrapper), plus
+`--no-merge-exidx-entries` and 64 KiB-aligned data, also as VitaSDK does.
+`tools/check_vita_elf.py` runs after every Vita link and fails the build if an absolute
+veneer or a misaligned segment comes back. The log now starts with the build time and
+the free memory.
+
+Second hardware run: it booted, but at 0-1 fps. The log showed `vitaGL init failed`:
+`vglInitExtended` returns whether vitaGL had to lower the resolution, not whether it
+started, so the GPU renderer was switched off by mistake. Fixed. The log now has a
+`perf:` line every 5 s (fps, share of time in GPU command decoding, GL calls,
+presenting, the game; vertex rate, decoding and transform shares; texture decodes).
+
+Third hardware run (GPU renderer on): menus and logos at 50-90 fps, but 3D at 2-3 fps.
+About 45,000 vertices per frame. The CPU spent ~17% of the time decoding them and ~31%
+transforming and lighting them; GL calls took 9% and the game itself ~22%. Video is
+limited by the game's own decoder (recompiled code, ~85%). Changes:
+
+- **Vertex transform and lighting on the GPU** (`gen_xf_vs`): XF matrix memory, lights
+  and channel colours are uniforms. Per-vertex matrix indices go in as attributes, and the
+  vertex shader does what `xf_vertex` did. `R3V_XF_CHECK=1` draws each batch both ways
+  and compares the pictures: 20,000 batches from the title screen into the level, no
+  difference. `R3V_GL_XF=0` returns to the CPU transform.
+- **Vertices decoded straight into the GPU buffer** (`gl_decode_raw`), from a
+  per-primitive plan of the attributes present; colours stay bytes; indexed draws.
+- **Bug fix:** per-vertex matrix indices were divided by 3. They are row numbers, like
+  the MATINDEX defaults (`GX_PNMTX1` = 3), so skinned models used the wrong matrices.
+- The `GL error 0500` came from `glPixelStorei(GL_UNPACK_ALIGNMENT)`, which vitaGL
+  rejects. Removed.
+- `ux0:data/r3vita/config.txt`: `NAME=value` lines become environment variables on the
+  Vita, so the desktop switches (`R3V_GL_XF=0`, `R3V_GL_SCALE`, ...) work there too.
+
+Fourth hardware run: 2D was fine, but with the GPU transform no 3D at all was visible
+(with the CPU transform it had been dark blue and glitchy). The cause was not the
+shaders. **vitaGL returns negative numbers for valid uniform locations** (a negated
+pointer); only -1 means "not found". The renderer skipped every upload whose location
+was not `>= 0`, so on the Vita no matrix, TEV colour, fog setting or sampler unit ever
+reached the shaders. All checks are now `!= -1`. Found by running vitaGL's GLSL-to-Cg
+translator on the host on the generated shaders (they translate and compile with
+NVIDIA's `cgc`), which ruled out the shader text, then reading vitaGL's
+`glGetUniformLocation`.
+
+Also: fog depth now comes from a varying (clip z and w, divided per fragment) instead
+of `gl_FragCoord.z`, which vitaGL maps to `WPOS`. `R3V_FOG_FRAGCOORD=1` brings back the
+old way for comparison.
+
+Fifth run: no change, so the uniforms were not the whole story. The shaders had been
+compiled with vitaShaRK's fast settings (`SHARK_OPT_UNSAFE`, fastmath, fastprecision,
+fastint). `fastprecision` lets the compiler use half floats, and this renderer needs
+full floats: 24-bit depth values for fog, 342-pixel viewport offsets, world-space
+positions in the GPU transform. Now `SHARK_OPT_DEFAULT` with fastmath only;
+`R3V_SHADER_FAST=1` restores the old settings. vitaGL's shader cache is keyed by the
+shader source alone, so each setting has its own cache folder
+(`shader_cache_full`, `shader_cache_fast`).
+
+To stop guessing, the renderer now runs a **self-test at start** and logs it: a
+uniform array indexed by a byte attribute in a vertex shader, vertex shader precision
+(1000.125 - 1000), fog-style 24-bit arithmetic in a fragment shader, and a fragment
+shader uniform array. Each draws into a small framebuffer and reads one pixel back.
+All four pass on Mesa. `R3V_GL_NOTEST=1` skips it.
+
+Sixth run, first self-test results from the Vita:
+- **`int()` rounds to nearest on the Vita's GPU** (ties to even): `int(5.5)` is 6,
+  `int(40.5)` is 40. GLSL truncates. The transform shader picked matrix rows with
+  `int(index + 0.5)`, so on the Vita every odd row number (`GX_PNMTX1` = 3, ...) read
+  the wrong matrix. Now `int(floor(...))`, exact on both.
+- Fog-style arithmetic works but a varying carries about 17-18 bits, not 24 (zc off by
+  16 in 16.7 million): harmless for fog.
+- Vertex shader precision and uniform arrays are fine at full precision.
+The screen was still black apart from the HUD, so there are now **debug views**,
+chosen with `R3V_GL_VIEW`: normal, no
+fog, vertex colour only, texture only, white (shows where geometry lands), no depth
+test. Each one tells which input of the picture is missing.
+
+Seventh run: still no 3D, in every view, so the GPU transform puts nothing on screen
+on the device. With the user's `libshacccg.suprx` in Vita3K's `ur0:data/`, Vita3K now
+runs the real vitaGL path (it needs `backend-renderer: Vulkan`; Mesa's lavapipe is
+enough, the OpenGL backend shows a black screen). There **both transforms draw the
+title's 3D correctly**: the remaining fault exists only on the hardware.
+
+So the Vita build now probes at start: the first 24 perspective batches are also drawn
+offscreen with the CPU transform and with variants of the GPU draw (as is, indices from
+client memory instead of an index buffer, all attributes as floats), read back and
+compared. The first variant that matches on 80% of the batches is kept; if none does,
+the CPU transform takes over. The log says what was picked. `R3V_XF_PROBE=0` skips it,
+`R3V_XF_VARIANT=1|2` forces a variant. On desktop every variant matches (also checked
+with `R3V_XF_CHECK` over 20000 batches each). In Vita3K `glReadPixels` returns zeros,
+so the probe gives up after 400 batches and keeps the GPU transform.
+
+Vita3K test loop (as user `tester`): `KEYS='45:x 90:Return' EVERY=20 T=250
+/home/tester/runcap.sh -r RAYM30001` presses keys at given seconds (xdotool; x is
+Cross, Return is START) and screenshots the virtual display into `/tmp/cap`. Log
+lines also go to `sceClibPrintf`, which Vita3K prints, since its `log.txt` is only
+flushed on a clean exit.
+
+### Testing in Vita3K
+
+Vita3K runs the VPK here (Xvfb + Mesa llvmpipe, OpenGL backend). The current version
+needs Qt 6.11, so it is built from the last version before Qt (commit `91f533f8^`).
+Notes:
+- run it as a normal user with a clean environment, and `SDL_AUDIODRIVER=dummy`
+  (without an audio device it crashes in `sceAudioOutOpenPort`)
+- in `config.yml`: `initial-setup: true`, `show-welcome: false`,
+  `show-live-area-screen: false`
+- install by extracting the VPK into `ux0/app/RAYM30001`, put the disc in
+  `ux0/data/r3vita/disc.iso`, run with `-r RAYM30001`
+- it loads the module at 0x80005000, not at its link address, which also checks the
+  veneer fix
+
+It runs the game with the software renderer (no `libshacccg.suprx` here), at a few fps
+on two server cores. That makes it a crash and boot check, not a speed measurement.
+
+## Next steps
+
+1. First run on a Vita: memory, vitaGL behaviour, and speed. The CPU side (game code,
+   command decoding, vertex transform) will be the limit there.
+2. Audio (AX HLE): the game runs with a silent DSP stub.
+3. Renderer accuracy against Dolphin: indirect textures, destination alpha, lines and
+   points, EFB peeks.
+
+## Tools used
+
+`R3V_TRACE=1` (register traces, disc reads named by file, ARAM DMA logs, interrupt
+stats), `R3V_GXLOG=FRAME[:N]` (GX state of the first N draws from a frame on),
+`R3V_CARDLOG=1` (memory card commands), `R3V_XFB_ALWAYS=1` (always present from
+the guest XFB),
+`tools/where.sh` (guest stacks of a running build), the `-DGK_TRACE_CALLS` build
+(recent guest calls), `tools/disasm.py main.dol ADDR [N]`, and gdb breakpoints on
+`f_XXXXXXXX`. At entry to a recompiled function, guest register rN is at
+`$rdi + 4*N`, LR at `$rdi + 648`, and guest RAM starts at `*(char**)&gk_mem`.
+
+## Speed on the Vita: first measurements and fixes
+
+The Vita now renders correctly (the probe picks a working draw variant, or the CPU
+transform). Speed work, step one, is measuring where time goes on the device:
+
+- **Idle loops** no longer spin. The recompiler finds three-instruction loops that poll
+  a small-data variable until it changes (the OS idle loop in `__OSReschedule` and four
+  others in this game) and emits `GK_IDLE`, which sleeps 0.1 ms at a time until the
+  next interrupt and counts the time. On desktop that loop alone was 40% of all CPU
+  samples; the perf line now shows it as "idle".
+- The perf line's **decoding** figure no longer includes GL batch flushes (they were
+  counted twice), and the second line counts **guest thread switches** per second.
+- `R3V_PROF=file` (headless, Linux) samples the program counter every millisecond;
+  `tools/prof_report.py exe file` turns that into a function profile.
+- Cheap fixes from the desktop profile: the write-gather pipe (every GX command and
+  immediate vertex is an MMIO store to 0xCC008000) skips the generic MMIO dispatch,
+  and indirect calls (`gk_call`, C++ virtual calls) go through a 4096-entry
+  direct-mapped cache before the binary search.
+- The GPU-transform probe gained two variants and now prefers **client arrays**
+  (vitaGL copies them into per-frame memory instead of allocating a buffer per
+  draw with `glBufferData`), and logs the pixel bounding boxes of the CPU and GPU
+  pictures for its first three batches.
+
+Device log after that build: the probe found that **every GPU-transform variant draws
+zero pixels** on the hardware (the CPU picture of the same batch covers the screen),
+so the Vita runs the CPU transform: about 100k vertices/s at 2-3 fps in 3D, with
+transform+lighting 30% and decoding 17% of the time (about 3 and 1.7 microseconds per
+vertex). Idle was 1-3%, guest thread switches 0/s in 3D: the time really is spent.
+
+Next build:
+- CPU transform: XF state is decoded once per primitive (projection, material and
+  ambient colours, enabled lights, light colours and positions, texgen setup) instead
+  of per vertex, with no divisions in the per-vertex code (the old code divided by 255
+  32 times per vertex). Checked against the GPU transform over 20000 batches: 0 differ.
+- CPU-transform batches are indexed: each vertex is converted to clip space once
+  instead of once per triangle corner (three times for strips), and uploads shrink.
+- Decoder: no per-vertex copy of the VAT struct, array bases read once per primitive.
+- Probe: 8 judged batches instead of 24 (the readbacks made it run at 0.2 fps), and on
+  the first one it draws the real shader's **stages** in white and logs the pixel
+  counts: attributes only, + position matrix, + projection, z forced to 0, constant
+  matrix rows, projection/viewport baked in as constants, divided by w in the shader.
+  The first stage that drops to zero is the broken step.
+
+## Speed, round three (2026-12-06)
+
+Device log of the previous build (first level, CPU transform, 2.4 fps, about 40,000
+vertices per frame): GPU commands 73% of the time (vertex decoding 16%,
+transform+lighting 25%, GL calls 10%, the rest mostly the conversion to the GL vertex
+layout), the game 25%. Everything ran on one of the Vita's three usable cores.
+
+To measure without a Vita:
+- `tools/pad_to_level1.txt`: a pad script that goes from boot to the first level
+  (new game, name, save, videos skipped). `R3V_PERF_EVERY=n` reports every n frames.
+- `R3V_TIME_SCALE=k` slows the guest clock k times, so the ARM build under qemu
+  (`qemu-arm`, about 12x slower) sees the same work per frame as a fast machine and
+  the pad script lands at the same moments. `R3V_PROF_FRAME=n` starts the sampler at
+  frame n; samples outside the executable are attributed to libraries.
+- `R3V_GXCAP=file:frame:n` records n frames of primitives (vertex data, CP/XF state)
+  and main memory; `R3V_GXBENCH=file` replays them through the old and the new vertex
+  path and times both, also under qemu. `R3V_VCHECK=1` runs the old path beside the
+  new one on every vertex and logs differences. `R3V_NULL_RASTER=1` skips the software
+  rasteriser; `R3V_GX_SLOW=us` adds a delay per primitive.
+- The ARM Linux build for qemu must define `GK_NO_FUSED_FMA` like the Vita: without
+  it `fma()` from libm (software on VFPv3) took 25% of the samples.
+
+Changes:
+- **One-pass vertex path** (`gx_fast.inc`): a plan made once per primitive (attribute
+  formats and offsets, the texture coordinates the batch uses, matrices, the viewport
+  folded into two constants per axis) drives a single pass that writes the packed GL
+  vertex (24 + 12 bytes per texture coordinate instead of 120). Byte-swapped loads.
+  Replay of four level frames: 2.1x faster than decode + transform + convert on ARM
+  (qemu), 2x on x86. 24 million vertices compared with the old path: none differ.
+- **Worker threads** take parts of large primitives (48+ vertices per part). Guest
+  threads are pinned to core 0, helpers to cores 1 and 2. A hand-off is checked and
+  timed at start ("vertex workers: n").
+- **GX thread** (`R3V_GX_THREAD`, on by default with GL): command processing, vertex
+  work and all GL calls run on core 1, like the GPU beside the CPU. Gather-pipe chunks
+  and VI fields go through a queue (at most 256 KB ahead, about the console's FIFO);
+  draw-done and token signals come back as events that the CPU side turns into PE
+  interrupts. The game still waits for draw-done once a frame (it spins on a flag), so
+  the overlap is within the frame.
+- **Gather pipe**: writes are byte-swapped stores into a 16 KB buffer, handed over at
+  sync points (CP/PE/PI-pointer reads, FIFO register writes, VI ticks, thread
+  switches, idle waits). Before, every write went through a byte loop and every 32
+  bytes through the parser. Bug found on the way: `GXEndDisplayList` reads the FIFO
+  write pointer to size the list, so that read must flush first.
+- Rewrites of unchanged BP state registers are dropped before they end a batch
+  (about two thirds of the 2000-5000 BP writes per frame in the level).
+- Textures are hashed once per frame (epoch: XFB copy, TLUT load, texture cache
+  invalidation) instead of at every bind: a hash touches up to 256 cache lines.
+- GL state shadow: unchanged program, texture, blend, depth, cull, scissor, colour
+  mask, framebuffer and viewport calls are not sent again.
+- **Floating point in the game code**: FPRs live in C locals like GPRs and CR fields
+  (synced around calls), and the Vita build uses plain float conversions instead of
+  the bit-exact PowerPC ones and skips the 25-bit multiplier emulation (`GK_FAST_FP`):
+  each of those moved a value between VFP and integer registers. Level CPU time of the
+  game under qemu: -18% (qemu emulates VFP conversions in software, so the device
+  should gain more).
+- The time base no longer needs a 64-bit division per read (40.5 ticks per us).
+- The CPU transform is the default again (`R3V_GL_XF=1` for the GPU one): it is the
+  path known to draw right on the device, and it batches across matrix loads, which
+  the GPU path cannot.
+
+The perf line now reports the GX thread and the game thread separately, and a third
+line gives per-frame vertices, primitives (and how many the workers shared), BP
+writes (and how many were unchanged), EFB copies and the vertex work share.
+
+## Round four (2026-12-06, after the first playable log)
+
+The device log of round three: title 10-20 fps, gameplay up to 25 fps (about 20 in
+the first level, 11-14 with 40-50k vertices per frame). The GX thread was the limit
+(96% busy, 82% of it vertex work), and "vertex workers: no answer": the helper never
+ran. Guest threads are created on core 0 and the helper was created there too, to
+move itself to core 2 when it first ran; but the start-up check spins on core 0
+waiting for it, and the Vita does not time-slice threads of equal priority, so it
+never ran. Helpers (`host_helper_create`) now start on their own core.
+
+**Stuck cutscene / no sound: the AX microcode.** The game's audio library sends the
+DSP a command list every 5 ms (`0xBABEnnnn` with the size, then the address). The old
+stub never answered, so the library never finished a frame: no sound, and voices
+never reached their end, so the scene where Murphy explains the score (it waits for
+the line of dialogue to finish) never went on. `ax.c` now runs the lists: setup,
+the PB list (decode ADPCM/PCM from ARAM, linear resampling, volume envelope and
+left/right mix with ramps, loop and end handling, sub-frame parameter updates),
+output to the buffer the audio DMA plays, then answers `0xDCD10002`. This game's
+lists: `00` setup, `07` main L/R from memory (ignored), `02` PB address, `03`
+process, `12` one word, `0A` compressor table, `0E` output (surround, L/R), `0F`
+end. PBs are 0xEC bytes (93 words of fields as in the SDK, then padding), mixer
+control 16 bits. The DMA buffer holds right, left; the player swapped them before.
+`R3V_AX=0` turns it off, `R3V_AXDUMP=n` logs lists and running voices, headless
+`R3V_WAV=file` records the output (levels and spectrum checked: music, no clipping).
+
+**Stick**: round dead zone with the rest of the travel rescaled, an octagonal gate
+of 0.79 (main) / 0.72 (C) of full range like the console's sticks, and a response
+curve (`R3V_STICK_CURVE`, default 1.5) because the Vita's short sticks give the
+same output for a much smaller movement.
+
+**Vertex path**: when nothing is lit, modelview, projection and viewport fold into
+one 4x4 matrix per primitive (NEON on the Vita: three multiply-adds per vertex);
+indexed attributes are prefetched eight vertices ahead. Replay benchmark on x86:
+2.3x the old path (was 2.0x), results within 3e-5.
+
+**The game spins on the draw-sync token** (`GXReadDrawSync` in a loop, function
+800B7B20 called from 801546DC) while the GX thread works: that was most of the
+"game" figure on the game thread. A token read that sees no change while the GX
+thread is busy now sleeps in 20 us steps until a signal arrives (counted as idle).
+On desktop the game thread went from 80% to 11-19% busy in the level.
+
+**Workers take pieces**: work is cut into 64-vertex pieces that the GX thread and the
+workers claim one at a time (job generation in the counter, so a late worker cannot
+take a piece of the next job), instead of fixed halves where the GX thread waited for
+the slower half. Replay with one worker on x86: 3.1x the old path.
+
+Tools: headless `R3V_AUTOSTEER=frame` steers towards red on screen (not good enough
+to finish the flight: lums and mushrooms have the same colour in this dark level).
+
+## Round five (2026-12-06): playable, sound, then the game thread
+
+Device log of round four: the cutscene goes on now, the stick feels right, sound
+works but crackles. Workers run (first hand-off 24 us). Heavy scenes: 12-15 fps,
+GX thread 63-90% busy, game thread 85-92% busy with "audio" (the AX emulation)
+11-13% of it: the game thread was the limit.
+
+- **Crackling**: the old output resampled each 5 ms block on its own, restarting
+  its phase (a 200 Hz rattle), and played with no buffer, so any late block was a
+  gap. `platform/audio_out.c` keeps one resampler across blocks, builds up a
+  latency target first (`R3V_AUDIO_LATENCY`, 100 ms), corrects drift by up to 2%,
+  and with `R3V_AUDIO_STRETCH` (on) slows the sound down without changing its
+  pitch when the game delivers less than real time (WSOLA: 16 ms grains placed
+  where they best match the previous one, up to 2x). Tested with recorded game
+  audio fed at 100/80/60/45% speed with delivery jitter: no dropouts down to 60%,
+  pitch kept, no clicks; without stretching 140 dropouts at 80%.
+- **AX on its own thread** (core 2, priority above the worker): the game thread
+  only queues the lists; the "done" mail is delivered at its next interrupt check.
+- **Calls keep the ABI's saved registers**: after a call the locals of r2, r13,
+  r14-r31, f14-f31 and cr2-cr4 are no longer reloaded, unless the callee (or one of
+  its callees) can change them: the recompiler computes, for every function, which
+  of those it writes without saving (helpers like `_restgpr_N`, `OSLoadContext`
+  and functions calling them), over the call graph to a fixed point. 8390 of 8396
+  functions keep them all or most; HLE hooks and functions with savepoints count
+  as changing everything. `GK_NO_ABI_RELOAD=1` turns it off, `GK_CLOB_DUMP=file`
+  lists the result.
+- **Guest RAM in physically contiguous memory** on the Vita (`R3V_PHYCONT=0` to
+  turn off): the system maps it with large pages, so the game's accesses over its
+  24 MB stop missing the TLB, which covers only 512 KB of 4 KB pages.
+- **memcpy and memset on the host**: the C library's byte-at-a-time copy
+  (0x800031EC) and fill (0x80003130) were 5% of the game thread's samples under
+  qemu. `runtime/src/gc/hle_mem.c` replaces them with host `memmove`/`memset`
+  when the range is in RAM (the guest loop otherwise, for MMIO). Hooked with
+  `@abi`, so the recompiler still analyses the original body for the
+  saved-register rule above. `find_os_symbols.py` finds both by structure.
+- **config.txt grows with new versions**: settings the template has and an
+  existing config.txt never mentions are appended to it, commented out, with
+  their explanations (the log says how many). Before, a config written by an
+  older build never showed new options such as `R3V_AUDIO_STRETCH`.
+- **"GX thread busy" could pass 100%**: a frame presented from inside an EFB copy
+  was counted both as decoding and as presenting. Now counted once, as
+  presenting. Busy figures in earlier logs were too high when that happened.
+- **Checked**: early frames 0-650 identical to the reference run, the level runs
+  to frame 2500 with 43-62k vertices a frame, GX bench 0 of 24M vertices differ,
+  recompiler tests 19/19, Vita3K boots to the menu with the GX thread, one vertex
+  worker, the DSP thread and 25 MB of contiguous guest RAM.
+
+## Round six (2026-12-07, after the round-five device log and a crash dump)
+
+Device log of round five, first level: 12-30 fps in 3D. In the heavy scenes (30-59k
+vertices a frame, 12-18 fps) the **GX thread was the limit**: 86-95% busy, 65-74% of
+it vertex work, GL calls 13-19%; the game thread 65-89%. Sound with stretching on
+sounded glitchy. The game crashed when the part of the first level where Globox
+hides was loading.
+
+**The crash** (core dump of the GX thread): inside vitaGL, drawing the quad that
+sets up the scissor test, a write through a null default-uniform buffer. That
+happens when `sceGxmBeginScene` failed for a framebuffer, here during an XFB copy
+(640x448). Every EFB copy used one framebuffer and attached its target texture to
+it; for a texture of another size vitaGL destroys the render target and the depth
+buffer and makes new ones, and frees the old ones only a few presented frames
+later, from a per-frame list of 128 render targets with no bounds check (its list
+of other buffers to free holds 16384, also unchecked, and every draw added two:
+`glBufferData` allocated a new vertex and index buffer each time). A stretch of
+copies and draws without a presented frame, like an area loading, can run out of
+render targets or memory. Fixes:
+- **A framebuffer per copy size** (up to 8, least recently used replaced): copies
+  of the same size never recreate a render target.
+- **No buffer allocation per draw** (see the GPU rings below).
+- **Frames shown again**: vitaGL frees memory only when a frame is presented, so
+  after 48 copies or 4000 draws without one, or when a batch does not fit in the
+  rings, the last frame is presented again (at a point between batches). The
+  second perf line counts these ("frames shown again").
+
+**Vertex work** (`gx_fast.inc`). A level capture (94,404 vertices) shows what the
+game draws: 47% unlit with indexed float position, RGBA8 colour and one float
+texture coordinate, 22% the same with two texture coordinates, 30% lit by two
+diffuse lights (direct RGBA8 colour, indexed float normals), the rest under 1%.
+- **NEON loop** for those formats, with no float compares and no float-to-integer
+  moves to ARM registers (each stalls the Cortex-A9 for ~20 cycles): colour bytes
+  are converted and stored by NEON, light terms are clamped with vmax, 1/sqrt is
+  vrsqrte with two Newton steps.
+- **Specialised loops** for the four common cases (unlit or lit, one or two
+  texture coordinates; all attributes indexed by 16 bits, one position matrix):
+  the plan lives in locals, so stores to the output do not force reloads (in the
+  general loop the compiler reloaded the plan after every store, because a byte
+  store may alias anything).
+- Counted with qemu's execution log on 60 primitives (23,581 vertices) of the
+  capture, per vertex: old loop 405 instructions with 5.7 float-to-ARM moves and
+  1.8 divisions/square roots (about 536 cycles with ~20 per move); general NEON
+  loop 312 (about 318 cycles); specialised loops 88 instructions, no stalls (about
+  94 cycles). Under qemu the NEON code runs slower than VFP code (qemu emulates each
+  NEON instruction), so qemu timings say nothing here; the instruction counts do.
+- Same results: GX bench check 0 of 94,404 vertices differ (positions, colours,
+  texture coordinates; no colour byte off by one), on ARM under qemu.
+- `R3V_NEON=0` turns the NEON loops off, `R3V_NEON_SPEC=0` only the specialised ones.
+
+**GPU rings** (Vita): vertices and indices of a batch are written straight into
+GPU-mapped memory (a 32 MB and an 8 MB ring from `vglAlloc`; the ring size must divide 2^32), and the draw points
+vitaGL at them with `vglBufferData`. Before, every draw had `glBufferData` allocate
+two buffers from vitaGL's heap, copy the data and queue the old buffers for freeing.
+What the GPU may still read starts at the ring position of four presented frames
+ago (vitaGL keeps three in flight); a batch that does not fit goes to the heap and
+the old path. `R3V_GPU_RING=0` turns them off.
+
+**The game thread** (the next limit once the GX thread is fast; 65-89% busy in the
+log). A desktop profile of the level (frames 2150-6000, rasteriser off) shows no hot
+spot: the hottest game function is 5%, the top ones are large floating-point
+routines, and in their ARM code over a third of the instructions are loads and
+stores of the register copies around calls.
+- **Call summaries** (recompiler): for every function, the registers it or
+  anything it calls may read or write (U) and may leave changed (W), over the call
+  graph to a fixed point (GPRs, FPR halves ps0 and ps1, CR fields). At a call site
+  only the locals in U(callee) are written back to the CPU struct and only those
+  in W(callee) reloaded; before, every call wrote back all registers the caller
+  had changed and reloaded all volatile ones plus every ps1. Indirect calls, `sc`
+  and `rfi` count as ABI calls (volatile registers, plus r1, r2, r13); the
+  OSSaveContext savepoint is transparent like an interrupt (the context saved
+  there is only restored into the same thread at the same point); OSLoadContext
+  reads r3 and never returns to its caller. r1, r2 and r13 are always written
+  back: the exception handler builds its frames below the interrupted r1 (with a
+  stale r1 it overwrote the caller's frame: the first try hung in the video
+  thread). A call may only change what it touches (W within U), else a reload
+  would pick up a value that was never written back (the second try failed to
+  load a file at boot). 8365 of 8396 functions get a known set; per call site the
+  write-backs go from 18.5 to 9.7 and the reloads from 14.3 to 7.4 on average. ARM
+  code of the four files holding the hottest functions: 11% fewer instructions and
+  19% fewer loads/stores (17% and 31% in the hot functions). `GK_NO_CALL_SUMMARY=1`
+  turns it off, `GK_SUMM_DUMP=file` lists the sets.
+- **Write-gather pipe inline**: a store to 0xCC008000 is appended to the runtime's
+  buffer in the generated code instead of through two calls (about 9% of the game
+  thread's samples on desktop).
+- Checked: recompiler tests 19/19; frames 0-650 identical to the reference run (the
+  intro video after it follows real time); 5000 frames into the first level with
+  the stick script (Murphy flying, red lums, tutorial texts).
+
+**A hang at the intro video** (found in Vita3K, about one start in two with a fresh
+memory card, also with last round's DSP thread but rarer there): the game thread
+spun with interrupts off in the game's `__DSPHandler`, which polls the DSP mailbox
+after every DSP interrupt. At the video the game halts the DSP, then resets it and
+leaves it halted. An AX list finished by the DSP thread in that window was answered
+(mail 0xDCD10002 and the DSP interrupt bit) when the game read the control
+register; the reset then cleared the mailbox but not the interrupt bit, and the
+handler waited for a mail that never came. Now the answer is only posted by a
+running DSP (booted, not halted, previous mail read), a reset drains the DSP thread
+and drops its answers and clears the DSP interrupt with the mailboxes. Checked in
+Vita3K: 0 hangs in 13 fresh starts after the fix.
+
+**Stall report**: when a perf interval presents no frame, the log adds a `stall:`
+line (the game thread's lr, ctr, r1, r3, msr; what the GX thread is doing; the
+vertex job state) and, once, the last 64 DSP events (`dsp:` lines).
+`R3V_DSP_LOG=1` logs every DSP event as it happens.
+
+**Sound**: stretching is off by default (`R3V_AUDIO_STRETCH=1` to turn it on) and
+the buffer is 150 ms (`R3V_AUDIO_LATENCY`).
+
+**Perf line**: the game thread's split no longer includes the sound emulation,
+which runs on core 2 (shown on its own); the second line shows how busy the vertex
+worker was and the frames shown again.
+
+## Round seven (2026-12-07, after the round-six device log and two screenshots)
+
+Device log of round six: the Globox area no longer crashed but showed the water
+reflection over everything; 13-20 fps in heavy scenes. The game thread was the
+limit there (70-94% busy running game code, waiting for the GX thread 0%); the GX
+thread was 45-78% busy, more than half of it vertex work.
+
+**Broken picture in the Globox area**: the area renders its water reflection into
+the EFB and copies it to a texture in the middle of the frame, then draws the scene
+on top with the depth test. vitaGL ends the scene at every framebuffer switch and by
+default neither stores nor reloads the depth buffer across scenes, so after the copy
+the depth buffer came back undefined and the reflection quad won everywhere (the
+debug views that turn off the depth test made the scene visible again). The EFB
+framebuffer now keeps its depth across scenes (`vglSetFramebufferStoreLoadMode`).
+
+**Intro video flicker**: frames are presented on every copy to the XFB, because in
+this game the VI never ends up pointing at a buffer whose tags are intact. The
+video player copies a blank EFB into the XFB and then the picture into the same XFB
+within one field, so every other presented frame was black. A copy with nothing
+drawn since the previous one is now presented at the next VI field, unless another
+copy comes first (`R3V_DEFER_BLANK=0` for the old behaviour). Frames 0-600 are
+identical to the reference run; from 650 on the video plays without black frames.
+
+**Frameskip** (`R3V_FRAMESKIP=n` draws one frame in n+1, up to 4; `auto`): a frame
+ends at a copy to the XFB with vertices drawn since the previous one (counting the
+video's blank copies locked frameskip 1 onto them). In a skipped frame the GX
+thread follows every state change and answers the PE tokens and draw-done waits but
+draws nothing, makes no EFB copies and presents nothing; its XFB is tagged so the
+screen keeps the last drawn frame. A frame whose copy does not clear the EFB is not
+followed by a skipped one. `auto` skips every other frame only while the GX thread
+is busy for nearly the whole frame time and longer than the game thread needs to
+make a frame (averaged). The game runs at 30 fps by design: on desktop the level
+keeps its frame rate with `auto` and skips almost nothing; with the GX thread slowed
+down (`R3V_GX_SLOW=150`) the game went from about 20 to about 27 frames per second
+(14 of them shown). When the game thread is the limit, as in the round-six device
+log, skipping would only show fewer frames. The perf line counts skipped frames.
+
+**Vertex output staging** (Vita): the vertex loops wrote straight into the GPU ring,
+uncached memory, with five small stores per vertex. Each run of up to 64 vertices is
+now built in a cached buffer on the stack and copied over in one go
+(`R3V_VSTAGE=0` to compare).
+
+**Paired-single loads and stores**: `psq_l`/`psq_st` with an unscaled float GQR (the
+common case) are done inline in the generated code; before, each went through a
+helper that reloaded the memory base and decoded the GQR.
+
+**Counters**: `R3V_PERF_MORE=1` adds timebase reads, interrupt checks and indirect
+calls per frame (desktop, first level: about 190, 50-75 and 5000: the game thread's
+time is the game's own code).
+
+- Checked: recompiler tests 19/19 and the paired-single tests; frames 0-600
+  identical to the reference run; 5000 frames into the first level with
+  `R3V_FRAMESKIP` off and auto, frameskip 1 and 2 through the intro video and the
+  title screen (5000 frames with 1); Vita3K: fresh-card starts to the intro video
+  with frameskip off, 1 and auto. The Globox area itself was not reached in testing.
+
+## Round eight (2026-12-08, after the round-seven device log)
+
+Device log: the Globox area was still unreadable; heavy scenes ran at 14-20 fps
+in steps (30, 20, 15) and did not go higher with the CPU overclocked; dialogs
+and cutscenes drifted out of sync with their voices.
+
+**Sound blocks**: the audio interrupt fell due every 5 ms of real time, but the
+game thread only ticks the hardware at loop back-edges and in its idle loop, and
+the tick log (R3V_DSP_LOG=seconds, with timestamps now) showed gaps of 12-18 ms
+even on the desktop. Each block that fell due in a gap repeated the buffer
+already played and raised an interrupt the game never saw: it mixed 70-170 of
+the 200 frames a second. The sound crackled and its streams, the voices among
+them, ran slower than the picture, which follows the clock. Late blocks are now
+owed and handed over as soon as the game has taken the previous one and read the
+DSP's answer for the last command list (20 ms at most); the output buffer's
+latency absorbs the delay. Desktop and Vita3K: 199-200 frames mixed a second,
+none repeated. The perf log has a "sound:" line. With the game's sound on time,
+the intro video in Vita3K plays at its full rate, and on the desktop the level
+runs at 60 fps where it held 30 before: the 30 was the game waiting for sound.
+R3V_AI_REPEAT=1 restores the old behaviour.
+
+**Frame pacing** (R3V_FPS_LIMIT, default 30): after a new frame is shown, the
+next refresh waits until 1/limit s has passed (not while the video player is
+loaded); and when the game is idle with a frame ready (the GX thread has copied
+one to the XFB, or has drawn since the last flip and has nothing left to do) and
+the limit allows, the next refresh comes at once instead of on the 60 Hz grid,
+so a frame a little slower than 33 ms is not held to 50 ms. The game's logic
+follows the clock (an artificially slowed run, R3V_GAME_SLOW, was further along
+at the same frame number), so irregular refreshes do not change its speed. The
+perf line counts refreshes brought forward. 0 = the old timing.
+
+**Widescreen** (R3V_WIDESCREEN, default 1): the game's own 16:9 mode with the
+published corrections for GRHP41 ("16:9 Aspect Ratio Fix", RibShark, Dolphin
+wiki): three scale factors at 805D9F70, 805DADB8, 805DAE98 set to 1, applied at
+every refresh, and the game's 16:9 flag (805D873C, set by its options menu) on,
+which takes the path the fix's branch patch forces. Checked against the expected
+values first. The output is 16:9, the films 4:3 (while vid_dll is linked).
+
+**Globox area**: not reached in testing (the area is inside a map, not at its
+start). Tools for it:
+- R3V_MAP_SWAP=a:b swaps two equal-length names in the disc's file table, e.g.
+  intro_10:intro_15 starts the first level in its second map.
+- Frame dumps: a touch on the Vita's rear touchpad (or R3V_DUMP_FRAME=n) writes
+  the next frame's GX commands, the GX registers and main memory to frameN.gxd;
+  R3V_GXREPLAY=file draws it again on the desktop (verified: the replay matches
+  the live frame), R3V_DUMP_COPIES=1 also writes every EFB copy and the EFB it
+  came from.
+- Each kind of EFB copy to a texture is logged once (size, format, intensity
+  bit, EFB pixel format; depth copies are flagged as unsupported).
+Copies of raw channels (R8, G8, B8, A8, RG8, GB8, and R4/RA4/RA8 without the
+intensity bit) now take that channel instead of the intensity.
+
+- Checked: frames 0-600 identical to the reference with widescreen and pacing
+  off; 4000-5000 frames into the first level with the defaults (30 fps there,
+  sound 199-200 frames a second); Vita3K to the intro video (menus 30 fps, film
+  4:3 at its full rate).
+
+## Round nine (2026-12-08, after the round-eight device log and a frame dump)
+
+**Globox area, found with the frame dump**: the replay of the dump from the device
+drew the same broken picture on the desktop, so it was not vitaGL. The draw log
+of the replay: the area renders its reflection (the scene mirrored) into the EFB,
+copies it twice at half size (blur), draws the result over the whole screen as a
+background, then resets the depth buffer by drawing a full-screen quad with
+colour writes off and a Z texture (BP 0xF5 = replace, 24-bit) whose texels give
+the depth, before drawing the scene. Z textures were not implemented: the quad
+wrote its own depth, almost "near", and nothing drawn after it passed the depth
+test, so only the background (the reflection) was visible. Z textures with
+"replace" and a uniform texture (this case) now set that constant depth through
+the depth range; the replay shows the scene. Varying Z textures and "add" are
+logged as unsupported.
+
+**Interrupt re-enable**: enabling interrupts (MSR EE 0 -> 1) always asked for a
+hardware tick at the next back-edge. The video player's wait for a free buffer
+disables and restores interrupts on every pass, so it ran a tick (clock read, GX
+events, VI, sound) per pass; elsewhere 41 checks per frame in the level. Now only
+when an interrupt is pending or something fell due while interrupts were off:
+28 checks per frame, 1 point less of game thread time on the desktop.
+R3V_KICK_ALWAYS=1 restores the old behaviour.
+
+**Device diagnostics**:
+- "game loops": every check at a loop back-edge (about once per millisecond)
+  records the address it came from (no cost in the generated code); the perf log
+  lists the top ones as offsets from gk_irq, and tools/hot_report.py names the
+  recompiled functions from the build's r3vita.velf. Samples land on the first
+  loop reached after the timer fired, so straight-line code is counted at the
+  loop that follows it.
+- "disc": reads, KB/s and the share of time the game thread was blocked reading.
+- The clocks in effect at start (444/222/222, crossbar now 166 MHz).
+
+**Video**: the films are HVQM4 (.h4m), decoded by the game's own code into a
+640x448 RGBA8 texture per frame. On the desktop the decoder and the conversion
+take about 0.8 ms a frame; the game thread is otherwise busy in the player's wait
+loop (f_817F1FAC, 55% of the samples). The device decoded 5 frames a second where
+Vita3K decodes 30: the device log's "game loops" lines during a film will show
+where the time goes before anything is replaced.
+
+## Round ten (2026-12-08, after the round-nine device log)
+
+**Rear touchpad**: the frame dump on a rear touch is gone (a touch by accident
+froze the game while it wrote the dump). R3V_DUMP_FRAME and the desktop replay
+stay for debugging.
+
+**Films**: the colour conversion of every film frame (planar YUV 4:2:0 to a
+640x448 RGBA8 texture in 4x4 tiles, through the module's lookup tables) is now
+host code, runtime/src/gc/hle_vid.c, hooked at 0x817F0818. Its output is the
+same byte for byte (R3V_VIDCHECK=1 runs both and compares: 20 film frames, 0
+bytes different); recompiled it took about 40 ARM instructions per pixel, and
+in the round-nine device log the conversion and the decoder were each about a
+seventh of the game thread's samples during a film. On the desktop the host
+version takes 0.44 ms a frame against 0.98 ms; the gap is wider on the Vita.
+The film decoder's functions (0x801EDB00-0x801F1820) only ever touch main RAM:
+R3V_MMIO_CENSUS=file (desktop) lists every recompiled function that takes the
+slow memory path (hardware registers, locked cache), and through boot, the
+film, the menus and the first level only 86 functions do, all in the SDK's
+hardware libraries. A new recompiler option, `[recomp] unchecked = [[lo, hi]]`,
+gives the functions in a range the stack's accessors (mask, no hardware test).
+The decoder's code is 23-69% smaller; the 393 film frames of the intro decode
+to the same pictures as with the old code (R3V_VIDHASH=1 logs a hash per film
+frame). Both speed-ups are in config/GRHP41.toml under [speedups], and
+prepare_game.py copies them into game.toml only when main.dol and vid_dll.rel
+are exactly the ones they were made for. The films run at 15 frames a second
+on the desktop; the perf log now has a "film" line (frames converted per
+second, conversion time).
+
+**Register traffic at calls** (gekkorecomp): a call writes back the locals the
+callee may read and reloads what it may change.
+- The memory HLE hooks (memmove, fill) counted as touching every volatile
+  register, and that spread to every caller of memset and memcpy: each such call
+  wrote back and reloaded all of the caller's FPR locals. They now have exact
+  summaries (HLE_EXACT in codegen.py).
+- Registers the ABI preserves are no longer written back before a direct call
+  unless the callee may change them or reads one it never saves (the rule
+  indirect calls already followed): compiled code only saves and restores them.
+- An indirect call is assumed to read the argument registers (r3-r10, f1-f8,
+  cr1, r11, r12), not every volatile one.
+Average registers written back at a call: 44 to 28; recompiled code 3.4%
+smaller on the Vita. Frames 0-600 are identical to the reference. On the
+desktop the difference is within the noise; the Vita's in-order core gains
+more from fewer stores.
+
+**Frame pacing**: when the game had finished a frame and copied it to the XFB,
+the refresh that shows it could still wait for the next field. That refresh
+now comes at once (like the catch-up refresh after a frame held by the limit).
+R3V_PULL_OLD=1 restores the round-nine rule. The perf log has a "frame
+timeline" line: after a flip, when the game first waited, when the GX thread
+had finished, when the next flip came, and why pull-in checks said no.
+
+**Pads**: the host pads are read once per video field and cached. The game
+probes the three empty ports about once per field each (about 180 SI
+transfers a second, each an interrupt), and every SI register read asked the
+host again (on the Vita two system calls each time).
+
+**Diagnostics**:
+- The "game loops" sampler only takes the timer's own ticks (before, every
+  check after an interrupt became pending counted too, which inflated the
+  interrupt dispatcher), and reports the share of samples inside interrupt
+  handlers.
+- Interrupts per second by cause, and time in their handlers.
+- Thread switches: average handover time and share of the time.
+- Desktop: R3V_PROF samples are tagged (game thread, game thread in an
+  interrupt, other threads): `tools/prof_report.py exe prof.txt 40 --tag 12
+  --libsyms`. R3V_CPUBENCH=from,to logs the game thread's CPU time between two
+  frames.
+
+## Round eleven (2026-12-09, after round ten's device log)
+
+**20 fps in 3D scenes**: the new frame timeline line showed it. After a flip
+the game finished its frame at 15-28 ms and the GX thread right after, yet the
+next flip came at 50 ms. This game waits for one refresh, then copies the frame
+it drew and sets it as the next frame buffer, which the following refresh
+shows. With the limit, a refresh that came while the game was still drawing
+showed the previous frame in the middle of the next one, and the limit then
+counted 1/30 s from there: the game finished, waited until 1/30 s after that
+mid-frame refresh, copied, and its frame was shown one more field later. Now,
+with a limit below 60 and no film playing, a refresh waits while the game is
+working (up to twice the limit, timed from the last refresh) and comes as soon
+as the game waits for it, no sooner than 1/limit s after the last flip, one refresh at a time (no catch-up
+burst). A refresh with nothing new to show is not held by the limit (it keeps
+the 60 Hz grid), which brings the two back in step after a refresh that came
+in the middle of a frame. The refresh that shows a frame is then the one that
+starts the next. R3V_PACE_GRACE changes the "twice".
+On the desktop with the game thread slowed (R3V_GAME_LOAD=350 from frame 2900):
+19 fps before, 27-30 fps now; at normal speed the level holds 30.1 fps
+(24.8 before, with the GX thread mostly the limit). R3V_PACE_OLD=1 restores the
+round-ten rule. R3V_FPS_LIMIT=40 gives 39.8 fps on the desktop.
+
+**The frame limit setting**: round ten's log had no "config:" line, so no
+setting from config.txt was in effect (most likely the line still started with
+#). The log now says so ("no setting is turned on ... remove the #"), the
+"frame pacing" line says when the limit is the default, and "NAME = value"
+with spaces is accepted.
+
+**Memory card**: the user's card had an allocation table whose first 512 bytes
+were written and the rest still erased: a save stopped after four of its
+sixty-four page programs. Every page program (128 bytes) and erase wrote the
+whole 512 KB image to the file; on the Vita that takes long enough that the
+card library's time limit ran out in the middle of a save, and the game then
+reported the card as corrupted. The image is now written lazily: only the
+changed range, once the card has been quiet for 0.3 s (and at exit on the
+desktop). A card left half written by an interrupted save is repaired at start
+when one copy of the directory or of the allocation table is good (the user's
+card: restored, empty). A full save on the desktop gives a valid card.
+
+**Films**:
+- The colour conversion (round ten's host version) took 17.8 ms a frame on the
+  Vita, a fifth of the game thread during films. Each frame is now split
+  between the game thread and two helper threads on cores 1 and 2
+  (R3V_VIDTHREADS=0: one thread). Each helper has its own "done" semaphore: a
+  Vita semaphore counts to 1, so two helpers posting one semaphore lost a post
+  and the game hung at the first film frame (seen in Vita3K, not on the
+  desktop).
+- The decoder's motion compensation (0x801EF300/39C/538/6E4, one call per 4x4
+  block: copy, horizontal, vertical and two-way averages) is host code, with
+  exact register summaries so the calls cost little. In the new-game film the
+  routine that calls them was a quarter of the samples.
+- The 394 film frames of the intro decode to the same pictures as round ten
+  (R3V_VIDHASH).
+
+## Round twelve (device log 08d07ee4)
+
+**What the log showed**: round eleven's pacing works on the device: the next
+flip comes right when the game starts waiting. Light scenes hold 30 fps. Heavy
+scenes run at 15-22 fps because both threads are full: the game thread is
+90-98% busy and the GX thread 80-92%. The game's hottest functions there are
+0x800BA0C0 (13.6% of samples, GX state upload), 0x80136284 (7.2%), 0x800594A0
+(6.3%) and 0x800BB23C (5.1%). The vertex worker on core 2 was only 27-30%
+busy.
+
+**Lag spikes**: in a scene that sits near the limit, round eleven showed each
+frame as soon as it was ready. Frames then alternated between 1/30 and 1/20 s,
+which looks like stutter. R3V_FPS_LIMIT=auto is now the default: 30 fps, and a
+steady 20 fps while the game can't keep 30. The limit drops to 20 when half of
+the last 30 frames took longer than 36 ms. It goes back to 30 when nine in ten
+of the last 60 frames were ready (the game waiting for its refresh) within
+30 ms. A number in R3V_FPS_LIMIT fixes the limit as before. Films ignore the
+limit. Checked on the desktop with the game slowed for 150 frames
+(R3V_GAME_LOAD=500, new R3V_GAME_LOAD_UNTIL): it drops to 20 and returns to 30
+about 200 frames after the load ends. Output is identical with auto and with a
+fixed 30.
+
+**Vertex work**: primitives of 64 vertices and more are now shared with the
+worker (128 before; pieces of 32), so it takes more of the GX thread's work in
+heavy scenes.
+
+**Films**: the decoder routine that runs motion compensation over a macroblock
+(0x801EF214, 33% of the new-game film's samples in this log) is host code
+(hle_vid_mc_blocks: copy, horizontal, vertical and two-way averages, four
+bytes at a time). The 394 frames of the intro film still hash the same. The
+intro film's remaining cost is the block decoder itself (0x801EFDAC, 28%, plus
+0x801F07D8, 0x801F0C08, 0x801F13E4), still recompiled code. A test with the
+game thread slowed during a film shows the player decodes every frame in order
+and never skips: the film glitches on the Vita come from frames arriving late,
+not from damaged pictures.
+
+**Punches hitting at the sides**: not changed. The game moves things in bigger
+steps per frame at 20 fps than at 30, so a fast swing can pass a target between
+two frames. A steady frame rate should make it more consistent.
+
+**Other changes**:
+- The front-touch tap that cycled the debug views is gone (the views stay in
+  config.txt as R3V_GL_VIEW).
+- While the memory card image has unwritten changes (a save, or a card
+  format), the PS button and the quick menu are locked
+  (sceShellUtilLock), so the system menu can't interrupt a save.
+- LiveArea: the title is "Rayman 3 Vita". R3V_LIVEAREA_DIR (cmake) or `--art`
+  (scripts/build_game.sh) takes the user's own pictures; without it the
+  project's own pictures are used. `livearea/` is in .gitignore.
+- scripts/build_game.sh: `--vita-only`, `--art DIR`, `--title NAME`; the VPK is
+  copied to the work folder. It made this round's VPK from the disc image.
+
+Regression: frames 0-600 of the scripted run match round eleven (both with
+R3V_WIDESCREEN=0, as the round-eleven reference was made).

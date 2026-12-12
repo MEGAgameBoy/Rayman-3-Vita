@@ -1,0 +1,16 @@
+# never commit anything derived from the game
+gen/
+*.dol
+*.iso
+*.gcm
+build*/
+__pycache__/
+# your own LiveArea pictures (R3V_LIVEAREA_DIR): not part of the project
+/livearea/
+*.rel
+*.vpk
+*.velf
+*.elf
+*.raw
+*.suprx
+work/
