@@ -18,9 +18,12 @@ import sys
 import time
 
 try:
-    import tomllib
-except ImportError:  # pragma: no cover
-    tomllib = None
+    import tomllib                      # Python 3.11+
+except ImportError:
+    try:
+        import tomli as tomllib         # older Python: pip/apt package tomli
+    except ImportError:
+        tomllib = None
 
 from .binfile import load, link_rel
 from .analyze import Analysis

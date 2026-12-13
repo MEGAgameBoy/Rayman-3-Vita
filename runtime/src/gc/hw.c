@@ -287,7 +287,7 @@ static int s_in_idle;                       /* the game thread is in gk_idle (wa
 static int s_pace_old;                      /* R3V_PACE_OLD=1: the round-ten frame pacing (comparisons) */
 static uint64_t s_last_field_us;            /* when the last refresh came */
 static uint32_t s_pace_grace = 2;           /* R3V_PACE_GRACE: refreshes wait for a busy game up to this many times the limit */
-/* R3V_FPS_LIMIT=auto (the default): 30, and a steady 20 while the game cannot
+/* R3V_FPS_LIMIT=auto: 30, and a steady 20 while the game cannot
  * keep 30 (frames that alternate between 1/30 and 1/20 s look worse than an
  * even 20). Down when half of the last 30 frames took longer than 36 ms; back
  * up when nine in ten of the last 60 were ready (the game waiting for its
@@ -309,8 +309,8 @@ static void fps_auto_frame(uint64_t interval, uint64_t ready) {
 }
 static void vi_pacing_init(void) {
     const char *e = getenv("R3V_FPS_LIMIT");
-    s_fps_auto = !e || !strcmp(e, "auto");
-    s_fps_limit = s_fps_auto ? 30 : atoi(e);
+    s_fps_auto = e && !strcmp(e, "auto");
+    s_fps_limit = !e || s_fps_auto ? 30 : atoi(e);
     if (s_fps_limit < 0) s_fps_limit = 0;
     if (s_fps_limit > 60) s_fps_limit = 60;
     s_limit_us = s_fps_limit ? 1000000u / (uint32_t)s_fps_limit - 300 : 0;
@@ -318,7 +318,8 @@ static void vi_pacing_init(void) {
     if (getenv("R3V_PACE_GRACE")) s_pace_grace = (uint32_t)atoi(getenv("R3V_PACE_GRACE"));
     if (s_fps_auto) host_log("frame pacing: auto (30 fps, a steady 20 in scenes too heavy for 30), frames shown when ready%s",
                              s_pace_old ? " (round-ten rule)" : "");
-    else if (s_fps_limit) host_log("frame pacing: limit %d fps, frames shown when ready%s", s_fps_limit, s_pace_old ? " (round-ten rule)" : "");
+    else if (s_fps_limit) host_log("frame pacing: limit %d fps%s, frames shown when ready%s", s_fps_limit, e ? "" : " (the default)",
+                                   s_pace_old ? " (round-ten rule)" : "");
     else host_log("frame pacing: off (60 Hz refresh, no limit)");
 }
 /* gk_idle: 1 when the next refresh should come now */

@@ -17,7 +17,7 @@ import sys
 
 
 def symbols(binary):
-    nm = 'arm-none-eabi-nm' if binary.endswith('.velf') else 'nm'
+    nm = 'arm-vita-eabi-nm' if binary.endswith('.velf') else 'nm'
     out = subprocess.run([nm, '-n', binary], capture_output=True, text=True).stdout
     addrs, names = [], []
     for line in out.splitlines():

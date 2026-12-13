@@ -71,7 +71,7 @@ def main():
     os.makedirs(work, exist_ok=True)
     with open(iso, 'rb') as f:
         hdr = read_at(f, 0, 0x440)
-        if be32(hdr, 0x1C) != 0xC2339F3D:
+        if len(hdr) < 0x440 or be32(hdr, 0x1C) != 0xC2339F3D:
             print('error: not a GameCube disc image (missing magic at 0x1C)')
             return 1
         game_id = hdr[:6].decode('latin-1')
@@ -133,7 +133,10 @@ def main():
     # main.dol and the film module are exactly the ones they were made for
     extra_hooks, unchecked = '', ''
     if os.path.exists(shipped) and sha1 in open(shipped).read():
-        import tomllib
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib
         sp = tomllib.load(open(shipped, 'rb')).get('speedups', {})
         rel_ok = any(hashlib.sha1(data).hexdigest() == sp.get('rel_sha1') for _, data in rels) and \
             f'base = 0x{sp.get("rel_base", 0):08X}' in rel_cfg

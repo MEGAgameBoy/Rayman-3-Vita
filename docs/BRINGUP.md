@@ -945,3 +945,97 @@ two frames. A steady frame rate should make it more consistent.
 
 Regression: frames 0-600 of the scripted run match round eleven (both with
 R3V_WIDESCREEN=0, as the round-eleven reference was made).
+
+## Round thirteen (device log 9f02eb51)
+
+**What the log showed** (fixed limit of 30 in config.txt, so the round-twelve
+auto limit was off): menus and light scenes hold 30 fps. The intro film still
+converts 6-12 frames a second. In the heaviest level scenes both threads are
+full:
+- The game thread is 85-98% busy. Its top loops are 0x800BA0C0 (11.4%,
+  __GXSetSUTexRegs), 0x80136284 (11.2%, the engine's script interpreter loop)
+  and 0x800594A0 (5.3%).
+- The GX thread is 80-95% busy, and 60-80% of that is vertex work (30,000 to
+  50,000 vertices a frame). The vertex worker is 45-63% busy.
+- "Presenting" is about 1%, so the GPU finishes every frame with time to spare.
+  A lower rendering resolution would therefore not raise the frame rate.
+
+**GPU transform**: the desktop renders the first 600 frames of the scripted
+run identically with R3V_GL_XF=1 and with the CPU transform. On the device,
+the last test (round three) drew nothing. The shader self-tests added since
+pass on the device: uniform arrays, precision and full-precision compilation.
+The Vita probe still checks the first eight 3D batches against the CPU
+transform and falls back to the CPU if none match. So R3V_GL_XF=1 is safe to
+try again, and it is the change that could free most of the GX thread.
+
+**Release builds**: build_vpk_windows.bat (drag the disc image onto it) runs
+build_vpk_linux.sh (first written as scripts/wsl_build.sh) in WSL. That script installs the build tools, then
+VitaSDK and the vitaGL packages with vdpm, then runs build_game.sh
+--vita-only and puts Rayman3Vita.vpk next to the disc image. Not yet run on
+Windows. The script's path handling (spaces, the pictures folder) was checked
+here with a stub build. .gitattributes keeps LF in the .sh and .py files and
+CRLF in the .bat. The Python tools accept 3.10 with tomli.
+
+### Round thirteen, second part (device log 8c5e6724, R3V_GL_XF=1)
+
+The probe still switched to the CPU transform, so that log ran on the CPU
+transform. Its stage counts narrow the fault down. The batch had 96,096 pixels
+with the CPU transform. With the real shader on the GPU it had 0. Each stage
+below changes the real shader in one way:
+
+| Stage | Change | Pixels |
+|---|---|---|
+| z=0 | z forced to 0, w left as computed | 88,316 |
+| divided | x, y and z divided by w in the shader, w = 1 | 88,316 |
+| constant rows | matrix rows as constants | 0 |
+| baked constants | projection and viewport baked in as constants | 0 |
+
+So x and y are right. The triangles only disappear when the computed z and w
+reach the GPU together. Uniform indexing and the projection uniforms are not
+the cause. The CPU path sends the same kind of homogeneous (z, w) and draws
+correctly, so the computed values themselves must differ on the hardware. One
+explanation that fits: w comes out negative there, and the hardware rejects
+z < 0 before the division. Dividing in the shader turns those values into a
+positive w and a positive z. That is still a guess.
+
+The probe therefore now also tries candidate fixes of the position output:
+- the whole position negated (the same point with the opposite sign of w);
+- z clamped to [-|w|, |w|];
+- z rebuilt as (z / w) * w;
+- w made positive (diagnostic only).
+
+It compares the pixels each one covers with the "divided" stage, which puts
+everything at the same screen positions. It keeps the first fix that matches
+within 5%. The remaining probe batches then check the draw variants with that
+fix. The log names the fix, or says that none matched.
+
+Checked on the desktop with R3V_XF_SIMBREAK=1, which negates the position the
+way the hardware fault is suspected to:
+- The probe picks "negated position".
+- All 8 probe batches match.
+- R3V_XF_CHECK finds 0 differences in 20,000 batches.
+
+The probe's outcome is saved in ux0:data/r3vita/xf_probe.txt, keyed to the
+build, so later starts skip the few slow seconds it costs. Delete the file to
+probe again. R3V_XF_FIX=1|2|3 forces a fix.
+
+**Defaults changed at the user's request**:
+- R3V_GL_XF=1 (the probe falls back to the CPU transform when nothing
+  matches).
+- R3V_FPS_LIMIT=30 fixed. The auto 30/20 mode stays available as
+  R3V_FPS_LIMIT=auto.
+
+**Punches to the side**: on the desktop without any limit
+(R3V_FPS_LIMIT=0), the game shows 33-42 frames a second in level 1. It
+waits for the GPU, not for a fixed 1/30 s, so its own target is 60 fps. At
+30 fps or less every game step is twice as long or more. A fist that homes
+in on a target at the side by turning a fixed amount per step then turns
+too little and misses. Not changed yet; the game code for that is not
+found yet.
+
+**Release**: build_vpk_linux.sh (repository root; it replaces
+scripts/wsl_build.sh) and build_vpk_windows.bat work on their own. Without
+a copy of the repository next to them, they clone it into ~/rayman-3-vita
+(in WSL on Windows) and update it on later runs. Checked here with a fake
+disc image: the clone works, then prepare_game.py stops with "not a
+GameCube disc image".

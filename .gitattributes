@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.py text eol=lf
+# kept byte for byte (CRLF), so the ZIP download runs in cmd.exe as is
+*.bat -text

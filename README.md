@@ -54,7 +54,8 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 
 ## Requirements
 
-- Linux or WSL with Python 3.11+, GCC, CMake and Ninja
+- Linux or WSL with Python 3.11+ (or 3.10 with `tomli`), GCC, CMake and Ninja
+  (the Windows builder installs all of this itself)
 - For tests: `gcc-powerpc-linux-gnu`, `binutils-powerpc-linux-gnu`, `qemu-user`
 - For the desktop build: `libsdl2-dev`
 - For the Vita build: [VitaSDK](https://vitasdk.org) with `VITASDK` set, plus vitaGL
@@ -64,6 +65,28 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 - Your own Rayman 3 GameCube disc image as an ISO/GCM
 
 ## Building for your copy of the game
+
+### On Windows: drag and drop
+
+1. Download `build_vpk_windows.bat` from the
+   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest)
+   (or use the one in a copy of this repository).
+2. Drag your Rayman 3 GameCube disc image (`.iso`) onto it.
+3. Wait. `Rayman3Vita.vpk` appears next to the disc image.
+
+The builder runs in WSL, the Linux that comes with Windows 10 and 11. If WSL isn't set
+up yet, the window says how (once: `wsl --install` in an administrator PowerShell, then
+a restart). The first build installs VitaSDK and the build tools (about 300 MB; it asks
+for your Linux password once) and takes 20-40 minutes in all; later builds are quicker.
+To use your own LiveArea pictures (see `--art` below), run
+`build_vpk_windows.bat disc.iso pictures_folder` from a command prompt.
+
+On Ubuntu or Debian, `bash build_vpk_linux.sh disc.iso` (also in the release) does the
+same. Both builders work on their own: without a copy of the repository next to them
+they download the source into `~/rayman-3-vita` (inside WSL on Windows) and update it
+on later runs.
+
+### By hand
 
 The quick way, from your disc image (extracts `main.dol` and `vid_dll.rel`, writes the
 config, recompiles and builds):
@@ -81,8 +104,9 @@ uses the project's own pictures. `--title` changes the LiveArea name ("Rayman 3 
 so it can't be shared. It also can't be built on the Vita itself: there is no C compiler
 for the console, and compiling the generated code takes about 20 minutes on a fast PC. At
 run time the VPK already reads everything else (levels, sounds, films) straight from your
-`disc.iso`. So a release is this source code, and everyone runs the command above once
-on their own PC (Linux or WSL) with their own disc image.
+`disc.iso`. So a release is this source code, and everyone makes their own VPK once, on their own
+PC, from their own disc image: on Windows by dropping the image on
+`build_vpk_windows.bat`.
 
 Or step by step:
 

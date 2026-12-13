@@ -35,11 +35,12 @@ static int s_gl_view;
 static int s_gl_dirty = 1;
 static const char *const s_gl_view_names[6] = { "normal", "no fog", "vertex colour only", "texture only",
                                                 "white (coverage)", "no depth test" };
-/* Vertex transform on the GPU (R3V_GL_XF=1) or on the CPU (default). The CPU
- * path (gx_fast.inc, shared with worker threads) is the one known to draw right
- * on the Vita; the GPU path batches less (every matrix load ends a batch) and
- * is only kept after the probe confirms it on the device. */
-static int s_gl_xf = 0;
+/* Vertex transform on the GPU (default) or on the CPU (R3V_GL_XF=0, gx_fast.inc,
+ * shared with worker threads). On the Vita the GPU path is only kept after the
+ * probe has checked it against the CPU path on the first 3D batches (and picked
+ * a position fix if the plain shader draws nothing there); otherwise the CPU
+ * transform takes over. */
+static int s_gl_xf = 1;
 static uint32_t s_xf_gen = 1;           /* bumped by every XF write */
 static int s_xf_check;                  /* R3V_XF_CHECK=1: compare GPU and CPU transform per batch */
 static void gl_xf_check(void);
@@ -63,7 +64,42 @@ static int s_probe_n, s_probe_ok[XF_NVAR];
  * 7 real, divided by w in the shader, 8 real reading gl_Position back for the
  * fog depth (the old shader). */
 static int s_xf_stage;
-#define XF_NSTAGE 9
+#define XF_NSTAGE 13
+/* Stages 9-12 are candidate fixes of the position output, tried on the device
+ * when the real shader draws nothing there: 9 the whole position negated (same
+ * point, opposite sign of w), 10 z clamped to [-|w|, |w|], 11 z rebuilt as
+ * (z / w) * w, 12 w made positive (diagnostic only). The probe keeps the first
+ * fix whose picture covers the same pixels as the CPU transform's. */
+static int s_xf_fix, s_xf_stages_done;
+static const char *const k_xf_fix_name[5] = { "none", "negated position", "z clamped to w", "z through z/w", "positive w" };
+/* The probe's outcome is kept in xf_probe.txt for the same build, so later
+ * starts skip it (a few slow seconds in the first 3D scene). */
+static void xf_probe_key(char *k, size_t n) {
+    snprintf(k, n, "%s %s %s", __DATE__, __TIME__, getenv("R3V_SHADER_FAST") && atoi(getenv("R3V_SHADER_FAST")) ? "fast" : "full");
+}
+static void xf_probe_save(int gpu, int fix, int var) {
+    char path[300], key[64]; snprintf(path, sizeof path, "%s/xf_probe.txt", host_save_dir()); xf_probe_key(key, sizeof key);
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n%d %d %d\n", key, gpu, fix, var); fclose(f); }
+}
+static int xf_probe_load(int *gpu, int *fix, int *var) {
+    char path[300], key[64], line[96]; snprintf(path, sizeof path, "%s/xf_probe.txt", host_save_dir()); xf_probe_key(key, sizeof key);
+    FILE *f = fopen(path, "r"); int ok = 0;
+    if (!f) return 0;
+    if (fgets(line, sizeof line, f) && !strncmp(line, key, strlen(key)) && line[strlen(key)] == '\n' && fscanf(f, "%d %d %d", gpu, fix, var) == 3)
+        ok = *var >= 0 && *var < XF_NVAR && *fix >= 0 && *fix <= 3;
+    fclose(f);
+    return ok;
+}
+static const char *xf_fix_code(int k) {
+    switch (k) {
+    case 1: return "  gp = -gp;\n";
+    case 2: return "  gp.z = clamp(gp.z, -abs(gp.w), abs(gp.w));\n";
+    case 3: return "  gp.z = (gp.z / gp.w) * gp.w;\n";
+    case 4: return "  gp.w = abs(gp.w);\n";
+    }
+    return "";
+}
 static GLuint s_efb_fbo, s_efb_tex, s_efb_depth;
 static int s_glw, s_glh;               /* EFB size in GL pixels */
 static GLuint s_vbo, s_quad_vbo;
@@ -173,7 +209,7 @@ static int tev_key(uint32_t *k) {
     k[n++] = (s_bp[0xF1] >> 20) & 15;                    /* fog: projection + function */
     k[n++] = (uint32_t)s_gl_xf;
     k[n++] = (uint32_t)s_gl_view;
-    k[n++] = (uint32_t)s_xf_stage;
+    k[n++] = (uint32_t)s_xf_stage | (uint32_t)s_xf_fix << 8;
     if (s_gl_xf) {                                       /* vertex shader: XF configuration */
         k[n++] = s_xf[0x1009] & 3;
         for (int i = 0; i < 4; i++) k[n++] = s_xf[0x100E + i] & 0x7FFF;
@@ -272,8 +308,14 @@ static void sb_replace(sbuf *b, const char *from, const char *to) {
     free(src); *b = o;
 }
 
+static const char *const k_gp_line = "c.z * u_vp[1].x + c.w * u_vp[1].y - c.w, c.w);\n";
+static void xf_fix_patch(sbuf *vs, int kind) {
+    char rep[400]; snprintf(rep, sizeof rep, "%s%s", k_gp_line, xf_fix_code(kind));
+    sb_replace(vs, k_gp_line, rep);
+}
 static void xf_stage_patch(sbuf *vs) {
-    static const char *gp = "c.z * u_vp[1].x + c.w * u_vp[1].y - c.w, c.w);\n";
+    static const char *gp = k_gp_line;
+    if (s_xf_stage >= 9) { xf_fix_patch(vs, s_xf_stage - 8); return; }
     if (s_xf_stage == 8) { sb_replace(vs, "v_zw = gp.zw;", "v_zw = gl_Position.zw;"); return; }   /* the old read-back */
     char add[600] = "";
     switch (s_xf_stage) {
@@ -385,6 +427,9 @@ static void gen_xf_vs(sbuf *vs, int ntex) {
     }
     if (s_fog_vary) sb_add(vs, "  v_zw = gp.zw;\n");
     sb_add(vs, "}\n");
+    {   static int simbreak = -1;                         /* R3V_XF_SIMBREAK=1: negate the position, to test the probe's fixes */
+        if (simbreak < 0) simbreak = getenv("R3V_XF_SIMBREAK") ? atoi(getenv("R3V_XF_SIMBREAK")) : 0;
+        if (simbreak) sb_replace(vs, "vec4 gp = vec4(", "vec4 gp = -vec4("); }
 }
 
 static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
@@ -396,7 +441,7 @@ static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
     static int fog_fragcoord = -1;                       /* R3V_FOG_FRAGCOORD=1: old path, for A/B tests */
     if (fog_fragcoord < 0) fog_fragcoord = getenv("R3V_FOG_FRAGCOORD") && atoi(getenv("R3V_FOG_FRAGCOORD"));
     s_fog_vary = fsel >= 2 && ntex < 8 && !fog_fragcoord;
-    if (s_gl_xf) { gen_xf_vs(vs, ntex); if (s_xf_stage) xf_stage_patch(vs); }
+    if (s_gl_xf) { gen_xf_vs(vs, ntex); if (s_xf_stage) xf_stage_patch(vs); else if (s_xf_fix) xf_fix_patch(vs, s_xf_fix); }
     else {
         /* vertex shader: positions arrive in GL clip space from the CPU */
         sb_add(vs, "attribute vec4 a_pos;\nattribute vec4 a_c0;\nattribute vec4 a_c1;\n");
@@ -789,9 +834,19 @@ int gx_gl_init(void) {
     if (s_gl_view) host_log("GL debug view %d: %s", s_gl_view, s_gl_view_names[s_gl_view]);
     const char *xe = getenv("R3V_GL_XF");
     if (xe) s_gl_xf = *xe != '0';
+    if (getenv("R3V_XF_FIX")) s_xf_fix = atoi(getenv("R3V_XF_FIX")) & 3;   /* force a position fix (tests) */
     s_xf_check = getenv("R3V_XF_CHECK") ? atoi(getenv("R3V_XF_CHECK")) : 0;
 #ifdef __vita__
     s_xf_probe = 8;
+    if (s_gl_xf && !getenv("R3V_XF_PROBE") && !getenv("R3V_XF_VARIANT") && !getenv("R3V_XF_FIX")) {
+        int gpu, fix, var;
+        if (xf_probe_load(&gpu, &fix, &var)) {
+            s_xf_probe = 0; s_gl_xf = gpu; s_xf_fix = fix;
+            s_xf_cvtx = k_xf_var[var].cvtx; s_xf_cidx = k_xf_var[var].cidx; s_xf_fattr = k_xf_var[var].fattr;
+            if (gpu) host_log("GPU transform: as checked at an earlier start (%s, fix '%s'); xf_probe.txt", k_xf_var[var].name, k_xf_fix_name[fix]);
+            else host_log("GPU transform: off, as found at an earlier start (delete xf_probe.txt to check again)");
+        }
+    }
 #endif
     if (getenv("R3V_XF_PROBE")) s_xf_probe = atoi(getenv("R3V_XF_PROBE")) ? 8 : 0;
     if (!s_gl_xf) s_xf_probe = 0;
@@ -1479,8 +1534,10 @@ static void gl_xf_check(void) {
         s_xf_probe = 0;
         if (!getenv("R3V_XF_CHECK")) s_xf_check = 0;
     }
-    if (probing && lit > 200 && s_probe_n == 0) {       /* stage diagnosis, once */
-        int px_st[XF_NSTAGE], view = s_gl_view;
+    int fix_new = 0;
+    if (probing && lit > 200 && !s_xf_stages_done) {    /* stage diagnosis, once */
+        int px_st[XF_NSTAGE], mis_st[XF_NSTAGE], view = s_gl_view, mn = (W * H + 3) / 4;
+        uint8_t *masks = malloc((size_t)XF_NSTAGE * (size_t)mn);
         for (int st = 0; st < XF_NSTAGE; st++) {
             s_xf_stage = st; s_gl_view = 4;                  /* white: every drawn pixel counts */
             tev_prog *ps = tev_program();
@@ -1497,14 +1554,34 @@ static void gl_xf_check(void) {
             glDrawElements(GL_TRIANGLES, s_xi_n, GL_UNSIGNED_SHORT, s_xi);
             glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px[0]);
             int c = 0;
-            for (int i = 0; i < W * H; i += 4) c += px[0][i] != 0;
+            for (int i = 0, j = 0; i < W * H; i += 4, j++) { c += px[0][i] != 0; if (masks) masks[st * mn + j] = px[0][i] != 0; }
             px_st[st] = c * 4;
         }
+        s_xf_stages_done = 1;
+        /* coverage reference: the "divided" stage (same screen positions as the real
+         * shader, perspective division done in the shader) */
+        for (int st = 0; st < XF_NSTAGE; st++) {
+            int mis = 0;
+            if (masks) for (int j = 0; j < mn; j++) mis += masks[st * mn + j] != masks[7 * mn + j];
+            mis_st[st] = mis * 4;
+        }
+        free(masks);
+        {   char line[400]; int k = snprintf(line, sizeof line, "GPU transform: pixels covered differently from the 'divided' stage:");
+            for (int st = 0; st < XF_NSTAGE && k < (int)sizeof line - 16; st++) k += snprintf(line + k, sizeof line - (size_t)k, " %d", mis_st[st]);
+            host_log("%s", line); }
+        int ref_px = px_st[7];
+        if (!s_xf_fix && ref_px > 400 && mis_st[0] * 5 > ref_px) {   /* the real shader is off: try the fixes */
+            for (int f = 1; f <= 3 && !s_xf_fix; f++)
+                if (mis_st[8 + f] * 20 < ref_px && px_st[8 + f] * 2 > ref_px) s_xf_fix = f;
+            if (s_xf_fix) { fix_new = 1; host_log("GPU transform: using the fix '%s' (matches the CPU picture)", k_xf_fix_name[s_xf_fix]); }
+            else host_log("GPU transform: no fix matches");
+        }
         host_log("GPU transform stages (pixels; CPU %d): real %d, attributes only %d, +matrix %d, +projection %d, "
-                 "z=0 %d, constant rows %d, baked constants %d, divided %d, old read-back %d (fog %d)", bbox[0][0] * 4, px_st[0], px_st[1], px_st[2],
-                 px_st[3], px_st[4], px_st[5], px_st[6], px_st[7], px_st[8], s_fog_vary);
+                 "z=0 %d, constant rows %d, baked constants %d, divided %d, old read-back %d, negated %d, z clamped %d, "
+                 "z through z/w %d, positive w %d (fog %d)", bbox[0][0] * 4, px_st[0], px_st[1], px_st[2],
+                 px_st[3], px_st[4], px_st[5], px_st[6], px_st[7], px_st[8], px_st[9], px_st[10], px_st[11], px_st[12], s_fog_vary);
     }
-    if (probing && lit > 200) {                          /* a batch with enough pixels to judge */
+    if (probing && lit > 200 && !fix_new) {              /* a batch with enough pixels to judge */
         s_probe_n++;
         for (int v = 0; v < XF_NVAR; v++) s_probe_ok[v] += match[v];
         if (s_probe_n <= 3) {                            /* what the pictures look like, for diagnosis */
@@ -1524,7 +1601,8 @@ static void gl_xf_check(void) {
             if (pick >= 0) {
                 s_xf_cvtx = k_xf_var[pick].cvtx; s_xf_cidx = k_xf_var[pick].cidx; s_xf_fattr = k_xf_var[pick].fattr;
                 host_log("GPU transform probe: keeping the GPU transform (%s)", k_xf_var[pick].name);
-            } else { s_gl_xf = 0; host_log("GPU transform probe: no variant matches, switching to the CPU transform"); }
+                xf_probe_save(1, s_xf_fix, pick);
+            } else { s_gl_xf = 0; host_log("GPU transform probe: no variant matches, switching to the CPU transform"); xf_probe_save(0, 0, 0); }
             if (!getenv("R3V_XF_CHECK")) s_xf_check = 0;
         }
     }
