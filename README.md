@@ -41,7 +41,7 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 
 ## Requirements
 
-- Linux or WSL with Python 3.11+ (or 3.10 with `tomli`), GCC, CMake and Ninja
+- Linux or WSL with Python 3.11+ (or 3.10 with `tomli`) and pyelftools, GCC, CMake and Ninja
   (the Windows builder installs all of this itself)
 - For tests: `gcc-powerpc-linux-gnu`, `binutils-powerpc-linux-gnu`, `qemu-user`
 - For the desktop build: `libsdl2-dev`

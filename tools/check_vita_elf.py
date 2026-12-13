@@ -18,7 +18,11 @@ usage: check_vita_elf.py r3vita.elf
 import struct
 import sys
 
-from elftools.elf.elffile import ELFFile
+try:
+    from elftools.elf.elffile import ELFFile
+except ImportError:
+    sys.exit("check_vita_elf.py needs pyelftools: sudo apt-get install python3-pyelftools "
+             "(or pip install pyelftools)")
 
 ARM_LDR_PC_LIT = 0xE51FF004            # ldr pc, [pc, #-4]
 THUMB2_LDR_PC_LIT = (0xF85F, 0xF000)   # ldr.w pc, [pc, #-0]

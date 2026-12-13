@@ -1053,3 +1053,10 @@ sizes, and the rebuilt library is identical in size to the one in use here,
 object by object. A marker file in the SDK records each build. Only
 SceShaccCgExt, libmathneon and taihen still come from vdpm. Checked here: the
 fetch by commit and both builds, which ran in 24 s.
+
+**Second Windows build**: vitaShaRK, vitaGL and the link all worked. The build
+then stopped in tools/check_vita_elf.py, the check after the link that catches
+absolute long-branch veneers, because pyelftools was not installed in WSL. The
+builder now installs python3-pyelftools, and the check script names the package
+when it is missing. Apart from tomli on Python 3.10, pyelftools is the only
+Python module outside the standard library that the build uses.

@@ -19,10 +19,11 @@ export PATH="$VITASDK/bin:$PATH"
 missing=
 for t in python3 cmake ninja git curl make bzip2 xz; do command -v $t > /dev/null || missing=1; done
 python3 -c 'import sys; sys.exit(sys.version_info >= (3, 11))' 2> /dev/null && ! python3 -c 'import tomli' 2> /dev/null && missing=1
+python3 -c 'import elftools' 2> /dev/null || missing=1     # tools/check_vita_elf.py, run after the link
 if [ -n "$missing" ]; then
   echo "== installing the build tools (sudo asks for your Linux password)"
   sudo apt-get update
-  sudo apt-get install -y python3 cmake ninja-build git curl make bzip2 xz-utils ca-certificates
+  sudo apt-get install -y python3 python3-pyelftools cmake ninja-build git curl make bzip2 xz-utils ca-certificates
   python3 -c 'import sys; sys.exit(sys.version_info >= (3, 11))' && sudo apt-get install -y python3-tomli
 fi
 
