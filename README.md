@@ -39,19 +39,6 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 | PS Vita build (eboot + VPK) | runs on hardware | tested on a PS Vita through twelve rounds of device logs |
 | Audio (DSP AX microcode) | done (high-level) | `runtime/src/gc/ax.c`: voices decoded, resampled and mixed; no effects |
 
-### Why this route
-
-- `SplaatSites/rayman-3` is an empty decomp template, so there is no decompiled code yet.
-  It targets the same GameCube build, though, so its C can later replace recompiled
-  functions one at a time.
-- `rayman3-hd-recompiled` uses the ReXGlue SDK, which maps Xbox 360 guest memory above the
-  4 GB boundary and renders through D3D12 or Vulkan. The Vita is a 32-bit ARM machine with
-  512 MB of RAM and no Vulkan.
-- `byvar/raymap` is a viewer. It knows the file formats but runs no game logic, so a
-  reimplementation would mean rewriting the whole engine and game logic.
-- The GameCube version needs 24 MB of RAM plus 16 MB of ARAM, uses 32-bit addresses that
-  map straight onto the Vita, and has a fixed-function GPU that can be translated.
-
 ## Requirements
 
 - Linux or WSL with Python 3.11+ (or 3.10 with `tomli`), GCC, CMake and Ninja
