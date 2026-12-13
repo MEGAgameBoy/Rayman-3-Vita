@@ -1039,3 +1039,17 @@ a copy of the repository next to them, they clone it into ~/rayman-3-vita
 (in WSL on Windows) and update it on later runs. Checked here with a fake
 disc image: the clone works, then prepare_game.py stops with "not a
 GameCube disc image".
+
+**First Windows build (user report)**: the build reached the runtime and
+failed with "implicit declaration of vglSetFramebufferStoreLoadMode". The
+vitaGL that vdpm installs is older than the one this port is developed with.
+Before that point everything worked: WSL, the VitaSDK install through vdpm,
+prepare_game.py and the recompiler.
+
+The builder now builds vitaShaRK (df24065) and vitaGL (a226645) from source,
+at the commits used here. vitaGL gets the same options: NO_SPLASHSCREEN=1
+HAVE_SHADER_CACHE=1 NO_DEBUG=1. The options were recovered by matching object
+sizes, and the rebuilt library is identical in size to the one in use here,
+object by object. A marker file in the SDK records each build. Only
+SceShaccCgExt, libmathneon and taihen still come from vdpm. Checked here: the
+fetch by commit and both builds, which ran in 24 s.

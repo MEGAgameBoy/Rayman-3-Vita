@@ -5,8 +5,9 @@
 # Run it from a copy of the repository, or on its own (downloaded from a
 # release): then it fetches the source into ~/rayman-3-vita first and updates
 # it on later runs. The first run installs the build tools and VitaSDK (about
-# 300 MB) and takes 20-40 minutes in all. Rayman3Vita.vpk is written next to
-# the disc image. It contains code made from your game: keep it to yourself.
+# 300 MB), builds vitaShaRK and vitaGL, and takes 20-40 minutes in all.
+# Rayman3Vita.vpk is written next to the disc image. It contains code made
+# from your game: keep it to yourself.
 set -e
 REPO_URL=https://github.com/MEGAgameBoy/Rayman-3-Vita
 ISO=$(readlink -f "${1:?usage: bash build_vpk_linux.sh disc.iso [pictures folder]}")
@@ -45,11 +46,31 @@ if [ ! -x "$VITASDK/bin/arm-vita-eabi-gcc" ]; then
   git clone --depth 1 https://github.com/vitasdk/vdpm "$HOME/.r3vita-vdpm"
   (cd "$HOME/.r3vita-vdpm" && ./bootstrap-vitasdk.sh)
 fi
-if [ ! -f "$VITASDK/arm-vita-eabi/lib/libvitaGL.a" ]; then
-  echo "== installing vitaGL and its libraries (once)"
+if [ ! -f "$VITASDK/arm-vita-eabi/lib/libmathneon.a" ] || [ ! -f "$VITASDK/arm-vita-eabi/lib/libSceShaccCgExt.a" ]; then
+  echo "== installing the libraries vitaGL needs (once)"
   [ -d "$HOME/.r3vita-vdpm" ] || git clone --depth 1 https://github.com/vitasdk/vdpm "$HOME/.r3vita-vdpm"
-  (cd "$HOME/.r3vita-vdpm" && ./vdpm vitaShaRK SceShaccCgExt libmathneon taihen vitaGL)
+  (cd "$HOME/.r3vita-vdpm" && ./vdpm SceShaccCgExt libmathneon taihen)
 fi
+
+# vitaShaRK and vitaGL are built from source, at the versions and with the
+# options this port is tested with (the packaged vitaGL can be older)
+build_lib() {   # name, repository, commit, make options
+  local name=$1 url=$2 sha=$3; shift 3
+  local mark="$VITASDK/arm-vita-eabi/lib/.r3vita-$name-$sha"
+  [ -f "$mark" ] && return 0
+  echo "== building $name ${sha:0:7} (once)"
+  local d="$HOME/.r3vita-src/$name"
+  rm -rf "$d"; mkdir -p "$d"
+  git -C "$d" init -q
+  git -C "$d" fetch -q --depth 1 "$url" "$sha"
+  git -C "$d" checkout -q FETCH_HEAD
+  make -C "$d" -j"$(nproc)" "$@"
+  make -C "$d" "$@" install
+  touch "$mark"
+}
+build_lib vitaShaRK https://github.com/Rinnegatamante/vitaShaRK df24065e65098b2d1ac533760109ad4367573f28
+build_lib vitaGL https://github.com/Rinnegatamante/vitaGL a226645aa83088ec6824b3e2c695c9bdf5b51217 \
+  NO_SPLASHSCREEN=1 HAVE_SHADER_CACHE=1 NO_DEBUG=1
 
 # the work folder stays inside Linux: compiling there is much faster than on C:
 WORK="$HOME/r3vita-work"
