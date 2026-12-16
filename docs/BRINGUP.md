@@ -1099,3 +1099,21 @@ accessors (SMR/SMW: a mask, a byte swap, the access).
   now backs 32 MB of guest RAM. The Vita keeps 24 MB of contiguous memory
   (25 MB is what is free). It relies on the game staying inside its 24 MB, as
   on the hardware.
+
+**GPU transform on the device (log 2cd099bc)**: the probe matched the CPU
+picture with the "z clamped to w" fix and the "client arrays" variant, so the
+GPU transform now draws right on the hardware. The fix suggests the computed z
+comes out slightly beyond ±w there, and the hardware then drops the whole
+triangle. It is slower, though. In the heavy scenes of level 1:
+
+| | GX thread | GL calls | Frames per second |
+|---|---|---|---|
+| CPU transform (earlier logs) | 80-95% busy | 5-9% | 15-20 |
+| GPU transform | 95% busy | 18-29% | 10-13 |
+
+With the GPU transform the vertex worker sits at 0%. Its batches end at every
+matrix load (190-390 draws a frame), each draw copies its client arrays, and
+the vertex preparation runs on the GX thread alone. R3V_GL_XF=0 is the default
+again. The Vita log's first line now names the source commit (R3V_VERSION,
+read by CMake at configure time), since an incremental build can keep an older
+build date.

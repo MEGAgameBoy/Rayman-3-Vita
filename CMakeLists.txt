@@ -92,6 +92,12 @@ if(VITA)
   add_executable(r3vita platform/vita/host_vita.c platform/audio_out.c)
   if(R3V_GL)
     target_compile_definitions(r3vita PRIVATE R3V_HAVE_GL)
+    # the source version in the log's first line (git commit, read at configure time)
+    execute_process(COMMAND git -C ${CMAKE_SOURCE_DIR} rev-parse --short HEAD
+                    OUTPUT_VARIABLE R3V_GIT_HASH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(R3V_GIT_HASH)
+      target_compile_definitions(r3vita PRIVATE R3V_VERSION="${R3V_GIT_HASH}")
+    endif()
   endif()
   target_link_libraries(r3vita r3v_runtime r3v_gen r3v_runtime ${R3V_GL_LIBS} m
     SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub ScePower_stub SceSysmodule_stub SceShellSvc_stub)

@@ -35,12 +35,15 @@ static int s_gl_view;
 static int s_gl_dirty = 1;
 static const char *const s_gl_view_names[6] = { "normal", "no fog", "vertex colour only", "texture only",
                                                 "white (coverage)", "no depth test" };
-/* Vertex transform on the GPU (default) or on the CPU (R3V_GL_XF=0, gx_fast.inc,
- * shared with worker threads). On the Vita the GPU path is only kept after the
- * probe has checked it against the CPU path on the first 3D batches (and picked
- * a position fix if the plain shader draws nothing there); otherwise the CPU
- * transform takes over. */
-static int s_gl_xf = 1;
+/* Vertex transform on the CPU (default: gx_fast.inc, shared with a worker
+ * thread) or on the GPU (R3V_GL_XF=1). On the Vita the GPU path is only kept
+ * after the probe has checked it against the CPU path on the first 3D batches
+ * (and picked a position fix if the plain shader draws nothing there). It
+ * draws right there with the "z clamped" fix, but heavy scenes ran at 10-13
+ * fps against 15-20 with the CPU path (device log 2cd099bc): its batches end
+ * at every matrix load, its vertex preparation runs on the GX thread alone,
+ * and the GPU's per-vertex lighting is not free either. */
+static int s_gl_xf = 0;
 static uint32_t s_xf_gen = 1;           /* bumped by every XF write */
 static int s_xf_check;                  /* R3V_XF_CHECK=1: compare GPU and CPU transform per batch */
 static void gl_xf_check(void);

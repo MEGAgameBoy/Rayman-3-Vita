@@ -412,10 +412,10 @@ static const char k_config_template[] =
     "# r3vita settings. One NAME=value per line; lines starting with # are ignored.\n"
     "# Remove the # in front of a setting to turn it on.\n"
     "\n"
-    "# Vertex transform in GPU shaders (1, the default) or on the CPU (0). The GPU\n"
-    "# transform is checked against the CPU one on the first 3D frames (a few slow\n"
-    "# seconds) and the CPU takes over if they differ; the log says which one runs\n"
-    "#R3V_GL_XF=1\n"
+    "# Vertex transform on the CPU (0, the default: faster on the Vita) or in GPU\n"
+    "# shaders (1, slower in heavy scenes for now). The GPU transform is checked\n"
+    "# against the CPU one on the first 3D frames and the log says which one runs\n"
+    "#R3V_GL_XF=0\n"
     "\n"
     "# Older fog depth method (for comparison)\n"
     "#R3V_FOG_FRAGCOORD=1\n"
@@ -604,7 +604,10 @@ void host_init(int argc, char **argv) {
         SceKernelFreeMemorySizeInfo mi;
         mi.size = sizeof mi;
         sceKernelGetFreeMemorySize(&mi);
-        host_log("r3vita (built " __DATE__ " " __TIME__ "), heap %d MB; free: user %d MB, cdram %d MB, phycont %d MB",
+#ifndef R3V_VERSION
+#define R3V_VERSION "unknown"
+#endif
+        host_log("r3vita " R3V_VERSION " (built " __DATE__ " " __TIME__ "), heap %d MB; free: user %d MB, cdram %d MB, phycont %d MB",
                  _newlib_heap_size_user >> 20, mi.size_user >> 20, mi.size_cdram >> 20, mi.size_phycont >> 20);
         host_log("clocks: CPU %d MHz, bus %d MHz, GPU %d MHz (crossbar %d MHz)", scePowerGetArmClockFrequency(),
                  scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
