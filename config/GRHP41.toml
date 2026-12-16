@@ -50,6 +50,28 @@ rel_base = 0x817EF300
 # The decoder's motion compensation (one call per 4x4 block) and the loop that
 # calls it for every block of a picture: host versions too.
 hooks = { "0x817F0818" = "hle_vid_yuv2rgba@orig", "0x801EF300" = "hle_vid_mc_copy@abi", "0x801EF39C" = "hle_vid_mc_h@abi", "0x801EF538" = "hle_vid_mc_v@abi", "0x801EF6E4" = "hle_vid_mc_hv@abi", "0x801EF214" = "hle_vid_mc_blocks@abi" }
-# The film decoder's functions only touch main RAM (R3V_MMIO_CENSUS): their
-# loads and stores skip the hardware-register test.
-unchecked = [[0x801EDB00, 0x801F1820]]
+# Functions that only touch main RAM: their loads and stores skip the
+# hardware-register test (a mask instead of a compare, a branch and an
+# out-of-line call). Made by tools/unchecked_scan.py from a census run through
+# boot, the films, the menus and level 1 (GK_CENSUS_ALL build,
+# R3V_MMIO_CENSUS), keeping checked every function seen on the slow path or
+# write-gather pipe, every function that builds a hardware address (lis
+# 0xCC00-0xCDFF, 0xE000-0xE0FF), and the SDK's hardware libraries as a whole
+# (0x800A0000-0x800C8000, 0x80150000-0x80181000, 0x801F3600-0x801F4000).
+# 7030 of 8296 functions; the film decoder (0x801EDB00-0x801F1820) is among them.
+unchecked = [
+  [0x80003100, 0x800139F4],
+  [0x80013C80, 0x80026174],
+  [0x800261C0, 0x80048024],
+  [0x800481B4, 0x80068A40],
+  [0x80068E08, 0x80069230],
+  [0x8006953C, 0x8007E978],
+  [0x8007FA7C, 0x80091994],
+  [0x800919CC, 0x800A04FC],
+  [0x800C802C, 0x800E5988],
+  [0x800E60A4, 0x8010A800],
+  [0x8010A908, 0x8011CD70],
+  [0x8011CF30, 0x801434B0],
+  [0x80145F5C, 0x80150310],
+  [0x80181344, 0x801F3600],
+]

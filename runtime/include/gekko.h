@@ -149,12 +149,26 @@ GK_INLINE void MW64(uint32_t ea, uint64_t v) {
 #define GK_HOSTS(ea)   (gk_mb + (uint32_t)(ea))
 #else
 #define GK_HOSTL(ea)   (gk_mb + ((ea) & 0x3FFFFFFFu))
+#ifdef GK_VERIFY_S                      /* desktop check of the unchecked accessors: report any that leave main RAM */
+void gk_census_slow(void);
+#define GK_HOSTS(ea)   ({ uint32_t s_ = (uint32_t)(ea); if (GK_UNLIKELY(!GK_FAST(s_, 1))) gk_census_slow(); gk_mb + (s_ & 0x01FFFFFFu); })
+#else
 #define GK_HOSTS(ea)   (gk_mb + ((ea) & 0x01FFFFFFu))
 #endif
-#define GMR8(ea)  ({ uint32_t e_ = (ea); GK_LIKELY(GK_FAST(e_, 1)) ? *GK_HOSTL(e_) : gk_mmio_read8(e_); })
-#define GMR16(ea) ({ uint32_t e_ = (ea); uint16_t v_; if (GK_LIKELY(GK_FAST(e_, 2))) { memcpy(&v_, GK_HOSTL(e_), 2); v_ = GK_BSWAP16(v_); } else v_ = gk_mmio_read16(e_); v_; })
-#define GMR32(ea) ({ uint32_t e_ = (ea); uint32_t v_; if (GK_LIKELY(GK_FAST(e_, 4))) { memcpy(&v_, GK_HOSTL(e_), 4); v_ = GK_BSWAP32(v_); } else v_ = gk_mmio_read32(e_); v_; })
-#define GMR64(ea) ({ uint32_t e_ = (ea); uint64_t v_; if (GK_LIKELY(GK_FAST(e_, 8))) { memcpy(&v_, GK_HOSTL(e_), 8); v_ = GK_BSWAP64(v_); } else v_ = gk_mmio_read64(e_); v_; })
+#endif
+/* GK_CENSUS_ALL (desktop analysis builds): every slow-path access, the
+ * write-gather pipe included, reports its call site (R3V_MMIO_CENSUS), so
+ * tools/unchecked_scan.py can tell which functions ever leave main RAM. */
+#ifdef GK_CENSUS_ALL
+void gk_census_slow(void);
+#define GK_SLOWHOOK() gk_census_slow()
+#else
+#define GK_SLOWHOOK() ((void)0)
+#endif
+#define GMR8(ea)  ({ uint32_t e_ = (ea); GK_LIKELY(GK_FAST(e_, 1)) ? *GK_HOSTL(e_) : (GK_SLOWHOOK(), gk_mmio_read8(e_)); })
+#define GMR16(ea) ({ uint32_t e_ = (ea); uint16_t v_; if (GK_LIKELY(GK_FAST(e_, 2))) { memcpy(&v_, GK_HOSTL(e_), 2); v_ = GK_BSWAP16(v_); } else { GK_SLOWHOOK(); v_ = gk_mmio_read16(e_); } v_; })
+#define GMR32(ea) ({ uint32_t e_ = (ea); uint32_t v_; if (GK_LIKELY(GK_FAST(e_, 4))) { memcpy(&v_, GK_HOSTL(e_), 4); v_ = GK_BSWAP32(v_); } else { GK_SLOWHOOK(); v_ = gk_mmio_read32(e_); } v_; })
+#define GMR64(ea) ({ uint32_t e_ = (ea); uint64_t v_; if (GK_LIKELY(GK_FAST(e_, 8))) { memcpy(&v_, GK_HOSTL(e_), 8); v_ = GK_BSWAP64(v_); } else { GK_SLOWHOOK(); v_ = gk_mmio_read64(e_); } v_; })
 #ifndef GK_FLAT_MEMORY
 /* The write-gather pipe (0xCC008000): every GX command, register value and
  * vertex index the game sends goes through it, a few hundred thousand stores
@@ -166,17 +180,17 @@ void gc_fifo_flush(void);
 #define GK_GP_PUT(T, b) do { uint8_t *p_ = gk_gp_wp; T b_ = (b); memcpy(p_, &b_, sizeof(T)); p_ += sizeof(T); gk_gp_wp = p_; \
     if (GK_UNLIKELY(p_ >= gk_gp_lim)) gc_fifo_flush(); } while (0)
 #define GMW8(ea, v)  do { uint32_t e_ = (ea); uint8_t w_ = (uint8_t)(v); if (GK_LIKELY(GK_FAST(e_, 1))) *GK_HOSTL(e_) = w_; \
-    else if (GK_PIPE(e_)) GK_GP_PUT(uint8_t, w_); else gk_mmio_write8(e_, w_); } while (0)
+    else if (GK_SLOWHOOK(), GK_PIPE(e_)) GK_GP_PUT(uint8_t, w_); else gk_mmio_write8(e_, w_); } while (0)
 #define GMW16(ea, v) do { uint32_t e_ = (ea); uint16_t w_ = (uint16_t)(v); if (GK_LIKELY(GK_FAST(e_, 2))) { w_ = GK_BSWAP16(w_); memcpy(GK_HOSTL(e_), &w_, 2); } \
-    else if (GK_PIPE(e_)) GK_GP_PUT(uint16_t, GK_BSWAP16(w_)); else gk_mmio_write16(e_, w_); } while (0)
+    else if (GK_SLOWHOOK(), GK_PIPE(e_)) GK_GP_PUT(uint16_t, GK_BSWAP16(w_)); else gk_mmio_write16(e_, w_); } while (0)
 #define GMW32(ea, v) do { uint32_t e_ = (ea); uint32_t w_ = (uint32_t)(v); if (GK_LIKELY(GK_FAST(e_, 4))) { w_ = GK_BSWAP32(w_); memcpy(GK_HOSTL(e_), &w_, 4); } \
-    else if (GK_PIPE(e_)) GK_GP_PUT(uint32_t, GK_BSWAP32(w_)); else gk_mmio_write32(e_, w_); } while (0)
+    else if (GK_SLOWHOOK(), GK_PIPE(e_)) GK_GP_PUT(uint32_t, GK_BSWAP32(w_)); else gk_mmio_write32(e_, w_); } while (0)
 #else
 #define GMW8(ea, v)  do { uint32_t e_ = (ea); uint8_t w_ = (uint8_t)(v); if (GK_LIKELY(GK_FAST(e_, 1))) *GK_HOSTL(e_) = w_; else gk_mmio_write8(e_, w_); } while (0)
 #define GMW16(ea, v) do { uint32_t e_ = (ea); uint16_t w_ = (uint16_t)(v); if (GK_LIKELY(GK_FAST(e_, 2))) { w_ = GK_BSWAP16(w_); memcpy(GK_HOSTL(e_), &w_, 2); } else gk_mmio_write16(e_, w_); } while (0)
 #define GMW32(ea, v) do { uint32_t e_ = (ea); uint32_t w_ = (uint32_t)(v); if (GK_LIKELY(GK_FAST(e_, 4))) { w_ = GK_BSWAP32(w_); memcpy(GK_HOSTL(e_), &w_, 4); } else gk_mmio_write32(e_, w_); } while (0)
 #endif
-#define GMW64(ea, v) do { uint32_t e_ = (ea); uint64_t w_ = (uint64_t)(v); if (GK_LIKELY(GK_FAST(e_, 8))) { w_ = GK_BSWAP64(w_); memcpy(GK_HOSTL(e_), &w_, 8); } else gk_mmio_write64(e_, w_); } while (0)
+#define GMW64(ea, v) do { uint32_t e_ = (ea); uint64_t w_ = (uint64_t)(v); if (GK_LIKELY(GK_FAST(e_, 8))) { w_ = GK_BSWAP64(w_); memcpy(GK_HOSTL(e_), &w_, 8); } else { GK_SLOWHOOK(); gk_mmio_write64(e_, w_); } } while (0)
 #define SMR8(ea)  (*GK_HOSTS((uint32_t)(ea)))
 #define SMR16(ea) ({ uint16_t v_; memcpy(&v_, GK_HOSTS((uint32_t)(ea)), 2); (uint16_t)GK_BSWAP16(v_); })
 #define SMR32(ea) ({ uint32_t v_; memcpy(&v_, GK_HOSTS((uint32_t)(ea)), 4); GK_BSWAP32(v_); })

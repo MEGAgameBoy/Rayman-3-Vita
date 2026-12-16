@@ -1060,3 +1060,42 @@ absolute long-branch veneers, because pyelftools was not installed in WSL. The
 builder now installs python3-pyelftools, and the check script names the package
 when it is missing. Apart from tomli on Python 3.10, pyelftools is the only
 Python module outside the standard library that the build uses.
+
+## Round fourteen: unchecked memory accesses for the game's own code
+
+Every guest load and store in generated code first tests whether the address
+is in main RAM. If not, it calls out of line for hardware registers, the
+write-gather pipe or locked cache. That costs a compare and a branch per
+access. It also costs registers: the compiler keeps values alive around a call
+that almost never happens. Until now only the film decoder used the unchecked
+accessors (SMR/SMW: a mask, a byte swap, the access).
+
+- **Census of everything.** A GK_CENSUS_ALL desktop build makes every slow
+  path, the pipe included, report its call site (R3V_MMIO_CENSUS=file). One
+  run went through boot, the films, the menus and level 1 (4,200 frames, pad
+  script). 179 functions took the slow path, all in the SDK's hardware
+  libraries and the film module.
+- **tools/unchecked_scan.py** maps the census to functions through the
+  binary's symbols. It keeps checked every function seen there, every function
+  that builds a hardware address (lis 0xCC00-0xCDFF or 0xE000-0xE0FF; 301 do,
+  including the engine's own immediate-mode vertex writers), and the SDK
+  hardware library areas as a whole (0x800A0000-0x800C8000,
+  0x80150000-0x80181000, 0x801F3600-0x801F4000). Inside those areas, register
+  pointers come from memory, where no scan can see them. The other 7,030 of
+  8,296 functions get the unchecked accessors: 14 ranges in
+  config/GRHP41.toml [speedups].
+- **Check.** A GK_VERIFY_S build makes the unchecked accessors themselves
+  report any address outside main RAM. A full session with that build found
+  0 such accesses.
+- **Same pictures.** Frames 0-800 (boot, logos, menus) are identical to the
+  old code. Later frames differ between any two runs, old code included,
+  because the film's length in frames depends on timing and the pad script's
+  presses shift with it.
+- **Size and speed (desktop).** The generated code's text went from 38.3 MB to
+  31.9 MB (-17%). The game thread's load in level 1 went from about 9-11% to
+  7-10% of a frame. On the Vita, with smaller caches, it should help at least
+  as much. Not measured there yet.
+- **Memory backing.** The unchecked accessors mask to 25 bits, so the desktop
+  now backs 32 MB of guest RAM. The Vita keeps 24 MB of contiguous memory
+  (25 MB is what is free). It relies on the game staying inside its 24 MB, as
+  on the hardware.

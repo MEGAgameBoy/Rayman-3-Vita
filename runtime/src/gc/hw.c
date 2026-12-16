@@ -23,7 +23,15 @@ static uint64_t s_tb_offset;
 #define LOG_ONCE(...) do { static int once_; if (!once_) { once_ = 1; host_log(__VA_ARGS__); } } while (0)
 
 void gc_mem_init(void) {
+    /* Unchecked accessors (SMR/SMW) mask addresses to 25 bits, so a stray
+     * pointer can reach up to 32 MB. The desktop backs all of it; the Vita
+     * keeps 24 MB (25 MB of physically contiguous memory is what is free) and
+     * relies on the game never going past its 24 MB, as on the hardware. */
+#ifdef __vita__
     gk_mem = (uint8_t *)host_alloc_guest_ram(GK_MEM1_SIZE + 64);
+#else
+    gk_mem = (uint8_t *)host_alloc_guest_ram(0x02000000u + 64);
+#endif
     s_aram = (uint8_t *)calloc(1, 16 << 20);
     if (!gk_mem || !s_aram) host_fatal("out of memory allocating guest RAM");
     s_tb_base_us = host_time_us();
@@ -1507,7 +1515,11 @@ static void census(uintptr_t pc) {
         if (!s_cen_pc[i]) { s_cen_pc[i] = pc; s_cen_n[i] = 1; return; } }
 }
 #define CENSUS() census((uintptr_t)__builtin_return_address(0))
+/* called from the generated code's slow paths in GK_CENSUS_ALL builds: the
+ * return address is inside the recompiled function itself */
+__attribute__((noinline)) void gk_census_slow(void) { census((uintptr_t)__builtin_return_address(0)); }
 #else
+void gk_census_slow(void) {}
 #define CENSUS() ((void)0)
 #endif
 uint8_t  gk_mmio_read8(uint32_t ea) { CENSUS(); uint32_t v = mmio_read(ea, 1); trace("R", ea, v, 1); return (uint8_t)v; }
