@@ -148,6 +148,8 @@ static void frame_done(int w, int h) {
     host_log("frame %d presented (%dx%d) at %.3f s", s_frames, w, h, (double)(now - t0) / 1e6);
     if (++s_frames >= s_max_frames) { fflush(stderr); exit(0); }
     prof_frame(s_frames);
+    extern void xl_prof_frame(int frame) __attribute__((weak));
+    if (xl_prof_frame) xl_prof_frame(s_frames);
 }
 
 /* R3V_WAV=file: what the game plays, as raw 16-bit stereo (rate in the log) */

@@ -1607,6 +1607,7 @@ void gc_tick(void) {
 static uintptr_t s_hot_pc[HOT_N];
 static uint32_t s_hot_n[HOT_N], s_hot_total, s_hot_irq;
 static volatile int s_hot_tick;
+__attribute__((weak)) uint32_t xl_guest_of_host(uintptr_t pc);   /* xl_boot.c, in the self-translating build */
 static void hot_sample(uintptr_t pc) {
     uint32_t h = (uint32_t)(pc >> 2) * 2654435761u >> 23;     /* 9 bits */
     for (int k = 0; k < 8; k++) {
@@ -1629,9 +1630,12 @@ void gc_hot_report(void) {
         top[nt++] = best;
     }
     char line[400]; int o = snprintf(line, sizeof line, "perf:   game loops (%u samples, %u%% in interrupts):", (unsigned)s_hot_total, (unsigned)(100u * s_hot_irq / s_hot_total));
-    for (int j = 0; j < nt && o < 360; j++)
-        o += snprintf(line + o, sizeof line - (size_t)o, " %+ld %u%%", (long)((intptr_t)s_hot_pc[top[j]] - (intptr_t)(uintptr_t)&gk_irq),
-                      (unsigned)(100u * s_hot_n[top[j]] / s_hot_total));
+    for (int j = 0; j < nt && o < 360; j++) {
+        uint32_t g = xl_guest_of_host ? xl_guest_of_host(s_hot_pc[top[j]]) : 0;   /* translated code: its guest function */
+        if (g) o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %u%%", (unsigned)g, (unsigned)(100u * s_hot_n[top[j]] / s_hot_total));
+        else o += snprintf(line + o, sizeof line - (size_t)o, " %+ld %u%%", (long)((intptr_t)s_hot_pc[top[j]] - (intptr_t)(uintptr_t)&gk_irq),
+                           (unsigned)(100u * s_hot_n[top[j]] / s_hot_total));
+    }
     host_log("%s", line);
     memset(s_hot_pc, 0, sizeof s_hot_pc); memset(s_hot_n, 0, sizeof s_hot_n); s_hot_total = 0; s_hot_irq = 0;
 }

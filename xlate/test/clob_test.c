@@ -40,29 +40,30 @@ int main(int argc, char **argv) {
     in.functions = funcs; in.nfunctions = nf;
     parse_list(argv[6], hooks, &nh); parse_list(argv[7], saves, &ns);
     xa_result r; xa_run(&in, &r);
-    uint32_t *clob = calloc((size_t)r.nfuncs, 4);
+    uint64_t *clob = calloc((size_t)r.nfuncs, 8);
     xs_input xi = { &r, gp, hooked, savepoint, NULL };
     xs_clobbers(&xi, clob);
     /* python: name regs... or ALL; functions not listed have 0 */
-    uint32_t *py = calloc((size_t)r.nfuncs, 4);
+    uint64_t *py = calloc((size_t)r.nfuncs, 8);
     FILE *f = fopen(argv[2], "r"); char line[2048];
     while (fgets(line, sizeof line, f)) {
         unsigned a; if (sscanf(line, "f_%x", &a) != 1) continue;
         const xa_func *fn = xa_find(&r, a);
         if (!fn) { printf("python has %08X, C does not\n", a); continue; }
         int k = (int)(fn - r.funcs);
-        if (strstr(line, " ALL")) { py[k] = XS_NONVOL_GPR; continue; }
+        if (strstr(line, " ALL")) { py[k] = XS_NONVOL; continue; }
         for (char *p = strchr(line, ' '); p && *p; ) {
             while (*p == ' ') p++;
-            if (*p == 'r') py[k] |= 1u << atoi(p + 1);
+            if (*p == 'r') py[k] |= 1ull << atoi(p + 1);
+            if (*p == 'f') py[k] |= 1ull << (32 + atoi(p + 1));
             while (*p && *p != ' ' && *p != '\n') p++;
             if (*p == '\n') break;
         }
     }
     int bad = 0;
     for (int k = 0; k < r.nfuncs; k++) if (py[k] != clob[k] && bad++ < 10)
-        printf("%08X: python %08X C %08X\n", r.funcs[k].start, py[k], clob[k]);
-    int nall = 0; for (int k = 0; k < r.nfuncs; k++) nall += clob[k] == XS_NONVOL_GPR;
-    printf("clobbers: %d functions, %d differ, %d clobber all saved GPRs\n", r.nfuncs, bad, nall);
+        printf("%08X: python %016llX C %016llX\n", r.funcs[k].start, (unsigned long long)py[k], (unsigned long long)clob[k]);
+    int nall = 0; for (int k = 0; k < r.nfuncs; k++) nall += clob[k] == XS_NONVOL;
+    printf("clobbers: %d functions, %d differ, %d clobber all saved registers\n", r.nfuncs, bad, nall);
     return bad != 0;
 }

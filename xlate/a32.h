@@ -64,6 +64,7 @@ static inline uint32_t a32_ldsth_i(int cond, int load, int kind, int rd, int rn,
 }
 static inline uint32_t a32_rev(int cond, int rd, int rm)   { return A32_COND(cond) | 0x06BF0F30u | (uint32_t)rd << 12 | (uint32_t)rm; }
 static inline uint32_t a32_rev16(int cond, int rd, int rm) { return A32_COND(cond) | 0x06BF0FB0u | (uint32_t)rd << 12 | (uint32_t)rm; }
+static inline uint32_t a32_revsh(int cond, int rd, int rm) { return A32_COND(cond) | 0x06FF0FB0u | (uint32_t)rd << 12 | (uint32_t)rm; }
 static inline uint32_t a32_sxth(int cond, int rd, int rm)  { return A32_COND(cond) | 0x06BF0070u | (uint32_t)rd << 12 | (uint32_t)rm; }
 static inline uint32_t a32_sxtb(int cond, int rd, int rm)  { return A32_COND(cond) | 0x06AF0070u | (uint32_t)rd << 12 | (uint32_t)rm; }
 static inline uint32_t a32_uxth(int cond, int rd, int rm)  { return A32_COND(cond) | 0x06FF0070u | (uint32_t)rd << 12 | (uint32_t)rm; }
@@ -123,3 +124,8 @@ static inline uint32_t a32_vcvt_d_s(int cond, int dd, int sm) { return A32_COND(
 static inline uint32_t a32_vcvt_s_d(int cond, int sd, int dm) { return A32_COND(cond) | 0x0EB70BC0u | A32_SD(sd) | A32_DM(dm); }
 static inline uint32_t a32_vcvt_s32_d(int cond, int sd, int dm) { return A32_COND(cond) | 0x0EBD0BC0u | A32_SD(sd) | A32_DM(dm); }
 static inline uint32_t a32_vmrs_apsr(int cond) { return A32_COND(cond) | 0x0EF1FA10u; }
+/* vpush/vpop {d(first)..d(first+n-1)} (n <= 16) */
+static inline uint32_t a32_vpush(int first, int n) { return 0xED2D0B00u | A32_DD(first) | (uint32_t)(2 * n); }
+static inline uint32_t a32_vpop(int first, int n) { return 0xECBD0B00u | A32_DD(first) | (uint32_t)(2 * n); }
+/* vmov.f64 Dd, #imm (VFP modified immediate; 0x70 = 1.0) */
+static inline uint32_t a32_vmov_imm(int cond, int dd, int imm8) { return A32_COND(cond) | 0x0EB00B00u | A32_DD(dd) | (uint32_t)(imm8 >> 4) << 16 | (uint32_t)(imm8 & 15); }

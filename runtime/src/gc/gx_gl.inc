@@ -1110,10 +1110,18 @@ static void gl_flush(void);
 static void gl_flush_body(void);
 static int gl_ring_reserve(int count, int ntri) {
     if (s_ring_on < 0) {
-        s_ring_on = !(getenv("R3V_GPU_RING") && atoi(getenv("R3V_GPU_RING")) == 0) &&
-                    gr_init(&s_vr, 32u << 20) && gr_init(&s_ir, 8u << 20);
-        if (s_ring_on) { glGenBuffers(1, &s_rvbo); glGenBuffers(1, &s_ribo); }
-        host_log("GPU rings: %s", s_ring_on ? "on (32 + 8 MB)" : "off");
+        /* 32 + 8 MB, or half or a quarter of that when the GPU heap is short
+         * (the translated code's memory is taken out of it at start-up) */
+        uint32_t mb = 0;
+        if (!(getenv("R3V_GPU_RING") && atoi(getenv("R3V_GPU_RING")) == 0))
+            for (uint32_t v = 32; v >= 8 && !mb; v >>= 1) {
+                if (!gr_init(&s_vr, v << 20)) continue;
+                if (gr_init(&s_ir, (v / 4) << 20)) mb = v;
+                else vglFree(s_vr.base);
+            }
+        s_ring_on = mb != 0;
+        if (s_ring_on) { glGenBuffers(1, &s_rvbo); glGenBuffers(1, &s_ribo); host_log("GPU rings: on (%u + %u MB)", (unsigned)mb, (unsigned)mb / 4); }
+        else host_log("GPU rings: off");
     }
     if (!s_ring_on) return 0;
     uint32_t st = (uint32_t)GLV_STRIDE(s_batch_ntex < 0 ? 8 : s_batch_ntex);

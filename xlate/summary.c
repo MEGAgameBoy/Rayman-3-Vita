@@ -63,6 +63,29 @@ static uint32_t gpr_saves(const ppc_insn *i) {
     }
 }
 
+/* FPRs whose ps0 an instruction writes (c->f[n].ps0 = ..., gk_psq_l) */
+static uint32_t fpr_writes(const ppc_insn *i) {
+    switch (i->op) {
+    case OP_fcmpu: case OP_fcmpo: case OP_mcrfs: case OP_mtfsf: case OP_mtfsfi: case OP_mtfsb0: case OP_mtfsb1:
+    case OP_ps_cmpu0: case OP_ps_cmpo0: case OP_ps_cmpu1: case OP_ps_cmpo1:
+    case OP_stfs: case OP_stfsu: case OP_stfsx: case OP_stfsux: case OP_stfd: case OP_stfdu: case OP_stfdx: case OP_stfdux:
+    case OP_stfiwx: case OP_psq_st: case OP_psq_stu: case OP_psq_stx: case OP_psq_stux:
+        return 0;
+    default: break;
+    }
+    const char *n = ppc_op_name(i->op);
+    if (n[0] == 'f' || (n[0] == 'p' && n[1] == 's') || !strncmp(n, "lf", 2)) return 1u << i->d;
+    return 0;
+}
+/* FPRs stored whole (MW64 of ps0, gk_psq_st) */
+static uint32_t fpr_saves(const ppc_insn *i) {
+    switch (i->op) {
+    case OP_stfd: case OP_stfdu: case OP_stfdx: case OP_stfdux:
+    case OP_psq_st: case OP_psq_stu: case OP_psq_stx: case OP_psq_stux: return 1u << i->d;
+    default: return 0;
+    }
+}
+
 typedef struct { int *v; int n, cap; } ivec;
 static void ipush(ivec *a, int x) {
     for (int k = 0; k < a->n; k++) if (a->v[k] == x) return;
@@ -70,14 +93,14 @@ static void ipush(ivec *a, int x) {
     a->v[a->n++] = x;
 }
 
-void xs_clobbers(const xs_input *in, uint32_t *clob) {
+void xs_clobbers(const xs_input *in, uint64_t *clob) {
     const xa_result *r = in->ana;
     int n = r->nfuncs;
-    uint32_t *saved = calloc((size_t)n + 1, 4);
+    uint64_t *saved = calloc((size_t)n + 1, 8);
     ivec *calls = calloc((size_t)n + 1, sizeof *calls), *tails = calloc((size_t)n + 1, sizeof *tails);
     for (int k = 0; k < n; k++) {
         const xa_func *f = &r->funcs[k];
-        uint32_t w = 0, sv = 0;
+        uint64_t w = 0, sv = 0;
         int special = 0;
         /* a transfer that leaves the function: f_X(c); return; or gk_jump */
         #define JUMP_OUT(t) do { uint32_t t_ = (t); \
@@ -88,8 +111,8 @@ void xs_clobbers(const xs_input *in, uint32_t *clob) {
             uint32_t a = f->addrs[j];
             ppc_insn i;
             ppc_decode(word_at(in, a), a, &i);
-            w |= gpr_writes(&i);
-            sv |= gpr_saves(&i);
+            w |= gpr_writes(&i) | (uint64_t)fpr_writes(&i) << 32;
+            sv |= gpr_saves(&i) | (uint64_t)fpr_saves(&i) << 32;
             int falls = 1;
             switch (i.op) {
             case OP_lswi: case OP_stswi: case OP_lswx: case OP_stswx: special = 1; break;
@@ -126,23 +149,193 @@ void xs_clobbers(const xs_input *in, uint32_t *clob) {
         }
         #undef JUMP_OUT
         saved[k] = sv;
-        clob[k] = (special || (in->hooked && in->hooked(in->user, f->start))) ? XS_NONVOL_GPR : (w & ~sv) & XS_NONVOL_GPR;
+        clob[k] = (special || (in->hooked && in->hooked(in->user, f->start))) ? XS_NONVOL : (w & ~sv) & XS_NONVOL;
     }
     for (int changed = 1; changed;) {
         changed = 0;
         for (int k = 0; k < n; k++) {
-            uint32_t c0 = clob[k];
-            if (c0 == XS_NONVOL_GPR) continue;
+            uint64_t c0 = clob[k];
+            if (c0 == XS_NONVOL) continue;
             for (int q = 0; q < calls[k].n; q++) {
                 int g = calls[k].v[q];
                 int tail = 0;
                 for (int t = 0; t < tails[k].n; t++) if (tails[k].v[t] == g) tail = 1;
                 c0 |= tail ? clob[g] : (clob[g] & ~saved[k]);
             }
-            c0 &= XS_NONVOL_GPR;
+            c0 &= XS_NONVOL;
             if (c0 != clob[k]) { clob[k] = c0; changed = 1; }
         }
     }
     for (int k = 0; k < n; k++) { free(calls[k].v); free(tails[k].v); }
     free(calls); free(tails); free(saved);
+}
+
+/* ------------------------------------------------------------ call summaries */
+
+#include "xlate.h"
+static xs_regs R_OR(xs_regs a, xs_regs b) { return (xs_regs){ a.g | b.g, a.f0 | b.f0, a.f1 | b.f1 }; }
+static xs_regs R_AND(xs_regs a, xs_regs b) { return (xs_regs){ a.g & b.g, a.f0 & b.f0, a.f1 & b.f1 }; }
+static xs_regs R_NOT(xs_regs a) { return (xs_regs){ ~a.g, ~a.f0, ~a.f1 }; }
+static int R_EQ(xs_regs a, xs_regs b) { return a.g == b.g && a.f0 == b.f0 && a.f1 == b.f1; }
+static const xs_regs RS_NONVOL = { XS_NONVOL_GPR, 0xFFFFC000u, 0 };
+static const xs_regs RS_SAVEABLE = { XS_NONVOL_GPR, 0xFFFFC000u, 0xFFFFC000u };
+static const xs_regs RS_ALL = { ~0u, ~0u, ~0u };
+/* gk_call: the argument registers (r3-r10, f1-f8 with ps1), r11, r12, r1, r2, r13 */
+static const xs_regs RS_ABI_ARGS = { 0x1FFEu | (1u << 13), 0x1FEu, 0x1FEu };
+static const xs_regs RS_ABI_U = { 0x3FFFu, 0x3FFFu, ~0u };      /* every volatile register, r2, r13 */
+static const xs_regs RS_ABI_W = { 0x1FF9u, 0x3FFFu, ~0u };      /* every volatile register but r1 */
+static const xs_regs RS_CTX_U = { (1u << 1) | (1u << 2) | (1u << 3) | (1u << 13), 0, 0 };
+static const xs_regs RS_ANCHORS = { (1u << 1) | (1u << 2) | (1u << 13), 0, 0 };
+
+static void lanes_to(xs_regs *r, uint64_t l) {
+    for (int n = 0; n < 32; n++) {
+        if (l >> (2 * n) & 1) r->f0 |= 1u << n;
+        if (l >> (2 * n + 1) & 1) r->f1 |= 1u << n;
+    }
+}
+
+void xs_summaries(const xs_sum_input *in, xs_summary *out) {
+    const xa_result *r = in->ana;
+    int n = r->nfuncs;
+    xs_regs *sv = calloc((size_t)n + 1, sizeof *sv), *gu = calloc((size_t)n + 1, sizeof *gu);
+    int *kind = calloc((size_t)n + 1, sizeof *kind);
+    ivec *calls = calloc((size_t)n + 1, sizeof *calls), *tails = calloc((size_t)n + 1, sizeof *tails);
+    for (int k = 0; k < n; k++) {
+        const xa_func *f = &r->funcs[k];
+        xs_regs ref = { 0, 0, 0 }, wr = { 0, 0, 0 }, sav = { 0, 0, 0 };
+        int unknown = 0;
+        #define JUMP_OUT(t) do { uint32_t t_ = (t); \
+            if (t_ == f->start || in_func(f, t_)) break; \
+            int g_ = find_func(r, t_); \
+            if (g_ >= 0) { ipush(&calls[k], g_); ipush(&tails[k], g_); } else unknown = 1; } while (0)
+        #define GK_CALL() do { ref = R_OR(ref, RS_ABI_ARGS); wr = R_OR(wr, RS_ABI_W); } while (0)
+        for (int j = 0; j < f->naddrs; j++) {
+            uint32_t a = f->addrs[j];
+            ppc_insn i;
+            const uint8_t *p = in->guest_ptr(a);
+            ppc_decode((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3], a, &i);
+            uint32_t grd, gwr;
+            uint64_t lrd, lwr;
+            xl_insn_gprs(&i, &grd, &gwr);
+            xl_insn_lanes(&i, &lrd, &lwr);
+            ref.g |= grd | gwr; wr.g |= gwr;
+            lanes_to(&ref, lrd | lwr); lanes_to(&wr, lwr);
+            switch (i.op) {                     /* gk_psq_l / gk_psq_st take the whole register */
+            case OP_psq_l: case OP_psq_lu: case OP_psq_lx: case OP_psq_lux:
+                ref.f0 |= 1u << i.d; ref.f1 |= 1u << i.d; wr.f0 |= 1u << i.d; wr.f1 |= 1u << i.d; break;
+            case OP_psq_st: case OP_psq_stu: case OP_psq_stx: case OP_psq_stux:
+                ref.f0 |= 1u << i.d; ref.f1 |= 1u << i.d; sav.f0 |= 1u << i.d; sav.f1 |= 1u << i.d; break;
+            case OP_stfd: case OP_stfdu: case OP_stfdx: case OP_stfdux: sav.f0 |= 1u << i.d; break;
+            default: break;
+            }
+            sav.g |= gpr_saves(&i);
+            int falls = 1;
+            switch (i.op) {
+            case OP_lswi: case OP_stswi: case OP_lswx: case OP_stswx: case OP_illegal: unknown = 1; falls = i.op != OP_illegal; break;
+            case OP_tw: case OP_twi: if (i.op == OP_tw ? i.d : i.to) unknown = 1; break;
+            case OP_sc: case OP_rfi:            /* through the exception path */
+                ref = R_OR(ref, RS_ABI_U); wr = R_OR(wr, RS_ABI_W);
+                if (i.op == OP_rfi) falls = 0;
+                break;
+            case OP_b: case OP_bc: {
+                int pc_idiom = i.lk && i.target == a + 4 && (i.op == OP_b || ppc_bo_always(i.bo));
+                if (pc_idiom) break;
+                if (i.lk) {
+                    int g = find_func(r, i.target);
+                    if (g >= 0) ipush(&calls[k], g); else GK_CALL();
+                } else {
+                    JUMP_OUT(i.target);
+                    if (i.op == OP_b || ppc_bo_always(i.bo)) falls = 0;
+                }
+                break;
+            }
+            case OP_bclr:
+                if (i.lk) GK_CALL();
+                else if (ppc_bo_always(i.bo)) falls = 0;
+                break;
+            case OP_bcctr:
+                GK_CALL();                      /* bctrl, or a switch's default */
+                if (!i.lk) {
+                    const xa_jt *jt = xa_jumptable(r, a);
+                    if (jt) for (int q = 0; q < jt->n; q++) JUMP_OUT(jt->targets[q]);
+                    if (ppc_bo_always(i.bo)) falls = 0;
+                }
+                break;
+            default: break;
+            }
+            if (falls && !(j + 1 < f->naddrs && f->addrs[j + 1] == a + 4)) {
+                int g = find_func(r, a + 4);
+                if (g >= 0) { ipush(&calls[k], g); ipush(&tails[k], g); } else unknown = 1;
+            }
+        }
+        #undef JUMP_OUT
+        #undef GK_CALL
+        xs_regs eu = { 0, 0, 0 }, ew = { 0, 0, 0 };
+        kind[k] = in->kind ? in->kind(in->user, f->start, &eu, &ew) : XS_PLAIN;
+        /* a hooked function keeps the facts of the guest code it replaces (as
+         * codegen.py analyses it); its own U and W come from its kind */
+        sv[k] = R_AND(sav, RS_SAVEABLE);
+        gu[k] = R_AND(R_AND(ref, RS_NONVOL), R_NOT(sv[k]));
+        if (in->gu_local) in->gu_local[k] = gu[k];
+        xs_summary *o = &out[k];
+        o->all = 0;
+        switch (kind[k]) {
+        case XS_EXACT: o->u = eu; o->w = ew; gu[k] = (xs_regs){ 0, 0, 0 }; break;
+        case XS_CTX_SAVE: o->u = RS_CTX_U; o->w = (xs_regs){ 1u << 3, 0, 0 }; break;
+        case XS_CTX_LOAD: o->u = RS_CTX_U; o->w = (xs_regs){ 0, 0, 0 }; break;
+        case XS_HOOK: o->all = 1; break;
+        default:
+            if (unknown) { o->all = 1; break; }
+            if (kind[k] == XS_HOOK_ABI) { o->u = RS_ABI_U; o->w = RS_ABI_W; break; }
+            o->u = ref;
+            o->w = R_AND(R_AND(wr, R_NOT(sv[k])), (xs_regs){ ~2u, ~0u, ~0u });
+            break;
+        }
+        if (o->all) { o->u = o->w = RS_ALL; }
+        o->u = R_OR(o->u, RS_ANCHORS);
+        if (o->all) o->u = RS_ALL;
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int k = 0; k < n; k++) {
+            xs_summary *o = &out[k];
+            if ((o->all && R_EQ(o->w, RS_ALL)) || kind[k] == XS_CTX_SAVE || kind[k] == XS_CTX_LOAD) continue;
+            xs_regs u = o->u, w = o->w;
+            int all = o->all;
+            for (int q = 0; q < calls[k].n; q++) {
+                int g = calls[k].v[q];
+                int tail = 0;
+                for (int t = 0; t < tails[k].n; t++) if (tails[k].v[t] == g) tail = 1;
+                if (out[g].all) all = 1;
+                u = R_OR(u, out[g].u);
+                w = R_OR(w, tail ? out[g].w : R_AND(out[g].w, R_NOT(sv[k])));
+            }
+            if (all) u = RS_ALL;
+            if (all != o->all || !R_EQ(u, o->u) || !R_EQ(w, o->w)) { o->all = all; o->u = u; o->w = w; changed = 1; }
+        }
+    }
+    for (int k = 0; k < n; k++) out[k].w = R_AND(out[k].w, out[k].u);
+    /* genuine reads of preserved registers, through the callees */
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int k = 0; k < n; k++) {
+            xs_regs g = gu[k];
+            for (int q = 0; q < calls[k].n; q++) {
+                int c = calls[k].v[q];
+                int tail = 0;
+                for (int t = 0; t < tails[k].n; t++) if (tails[k].v[t] == c) tail = 1;
+                g = R_OR(g, tail ? gu[c] : R_AND(gu[c], R_NOT(sv[k])));
+            }
+            g = R_AND(g, RS_NONVOL);
+            if (!R_EQ(g, gu[k])) { gu[k] = g; changed = 1; }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        xs_summary *o = &out[k];
+        int full = R_EQ(o->u, RS_ALL);             /* (codegen.py: U == ALLREG, CR included) */
+        if (o->all || full || kind[k] == XS_CTX_SAVE || kind[k] == XS_CTX_LOAD || kind[k] == XS_HOOK) o->uc = o->u;
+        else o->uc = R_OR(R_OR(R_OR(R_AND(o->u, R_NOT(RS_NONVOL)), o->w), R_AND(gu[k], o->u)), RS_ANCHORS);
+    }
+    for (int k = 0; k < n; k++) { free(calls[k].v); free(tails[k].v); }
+    free(calls); free(tails); free(sv); free(gu); free(kind);
 }

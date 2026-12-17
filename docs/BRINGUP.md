@@ -1165,3 +1165,39 @@ machine code at boot.
 - Not yet: speed. The translated code keeps FPRs in the struct, writes every compare
   result to its CR byte, and caches only six GPRs. GCC's -O2 build of the generated C
   is faster. Next: FPRs in VFP registers, compare-and-branch fusion, more GPRs.
+
+## Round sixteen: faster translated code (device log 1f706359)
+
+The self-translating VPK booted (16 MB reserved for the code) but ran level 1 at 8-11
+fps, against 17-25 for the PC-built VPK: the game thread was 98% busy. Measured under
+qemu with a profile of the first level (frames 3100-3500, `XL_PROFILE`), joined with
+the static cost of each translated instruction (`xlate/test/static_cost.c`,
+`tools/xl_profile.py`): 5.6 ARM instructions ran per guest instruction. Now 4.3:
+
+- Slow paths (hardware access, interrupt checks, non-float GQR types) moved after
+  each function's epilogue, so the common path falls through.
+- Dead compare stores: a CR liveness pass skips the CR byte of a compare whose only
+  reader is the branch right after it (that branch tests the ARM flags). Calls leave
+  cr0, cr1 and cr5-cr7 undefined and returns hand back cr2-cr4, as the ABI says.
+- Call summaries: `xlate/summary.c` now ports all of codegen.py's U / W / UC sets
+  (GPRs and both FPR lanes). It matches the Python dump on 8396 functions, apart from
+  two where it is more careful (`xlate/test/summ_test.c`). A call stores only what the
+  callee may read and reloads only what it may change.
+- A fast entry: each function has a C entry that sets r10/r11 and calls the fast entry,
+  which pushes only the cache registers it uses. Translated code calls fast entries.
+- FPR lanes in d8-d15 (kept across calls); a function without direct calls also uses
+  d16-d31.
+- Loads go straight into the cached register, stores straight from it; halfword loads
+  are `ldrh` + `rev16`/`revsh`; stack `lmw`/`stmw` compute the address once.
+- Single-precision results set ps1 = ps0 lazily: the write waits for the next reader,
+  call, branch or label, and most are overwritten before.
+- `dcbi` translates to nothing (the runtime's `gk_dcbi` does nothing).
+- `xl_insn_gprs` no longer counts displacement bits of FP D-form loads as rB, nor
+  `sync` and the cache hints as reads.
+
+Checks: the harness (stubs now follow the call summaries, volatile CR fields are not
+compared), and frames 0-1200 under qemu identical to the GCC-compiled generated C.
+(The older reference frames from frame 550 on came from an older runtime.)
+
+Also: the GPU rings fall back to 16 + 4 or 8 + 2 MB when 32 + 8 do not fit next to the
+translated code, and the loop sampler names guest functions (`fXXXXXXXX`) in the log.

@@ -158,6 +158,10 @@ def main(argv=None):
                 {f'f_{a:08X}': HLE_EXACT[hooks[a].split('@')[0]] for a in hooks if hooks[a].split('@')[0] in HLE_EXACT}
             summ = call_summaries(rfacts, {n: f[2] for n, f in facts.items()}, {n: f[3] for n, f in facts.items()}, hk, hk_abi,
                                   ctx_save, ctx_load, exact)
+            if os.environ.get('GK_UC_DUMP'):        # exact masks, for xlate/test/summ_test.c
+                with open(os.environ['GK_UC_DUMP'], 'w') as d:
+                    for name in sorted(summ[0]):
+                        d.write(f'{name} {summ[0][name]:x} {summ[1][name]:x} {summ[2][name]:x}\n')
             if os.environ.get('GK_SUMM_DUMP'):
                 with open(os.environ['GK_SUMM_DUMP'], 'w') as d:
                     for name in sorted(summ[0]):

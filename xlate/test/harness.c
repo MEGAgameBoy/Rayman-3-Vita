@@ -13,6 +13,8 @@
 #include "xlate.h"
 #include "analyze.h"
 #include "rel.h"
+#include "summary.h"
+#include "game_kinds.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -55,14 +57,26 @@ void gc_fifo_flush(void) { s_cur->flushes++; gk_gp_wp = s_cur->pipe; }
 /* Every guest function is a stub here (run_tests.sh renames the generated
  * definitions to ref_*): it logs the call and changes the volatile registers
  * as a function of the target and the state, the same way for both runs. */
+/* the call summaries (summary.h) both sides follow: a stub reads only what
+ * its target's summary says a call site stores first (UC) and changes only
+ * what it says may change (W), so code that keeps the other registers in
+ * host registers across the call sees the same as code that does not */
+static int stub_masks(uint32_t target, uint32_t *uc, uint32_t *w);
 void xt_stub(CPU *c, uint32_t target) {
     wl(0, target, c->lr);
-    uint32_t h = hash32(target ^ c->r[3] ^ c->r[4] * 3u);
-    c->r[0] = h; c->r[3] = hash32(h + 3); c->r[4] = hash32(h + 4);
-    for (int g = 5; g <= 12; g++) c->r[g] ^= hash32(h + (uint32_t)g);
+    uint32_t uc = ~0u, w = ~0u;
+    stub_masks(target, &uc, &w);
+    uint32_t r3 = uc >> 3 & 1 ? c->r[3] : 0, r4 = uc >> 4 & 1 ? c->r[4] : 0;
+    uint32_t h = hash32(target ^ r3 ^ r4 * 3u);
+    if (w & 1) c->r[0] = h;
+    if (w >> 3 & 1) c->r[3] = hash32(h + 3);
+    if (w >> 4 & 1) c->r[4] = hash32(h + 4);
+    for (int g = 5; g <= 12; g++) if (w >> g & 1) c->r[g] ^= hash32(h + (uint32_t)g);
     c->cr[0] = (uint8_t)(h & 0xE); c->cr[1] = (uint8_t)(h >> 4 & 0xE);
     c->ctr = hash32(h + 99); c->xer_ca = h >> 31; c->lr = hash32(h + 7);
-    if (++s_irqs >= s_irq_limit) siglongjmp(s_jb, 1);
+    /* counted, but runs stop only at interrupt checks (loops always have one):
+     * across a call, registers outside UC may still be in host registers only */
+    ++s_irqs;
 }
 void gk_call(CPU *c, uint32_t target) { xt_stub(c, target ^ 0x40000000u); }
 void gk_jump(CPU *c, uint32_t target) { xt_stub(c, target ^ 0x20000000u); }
@@ -87,7 +101,7 @@ void gk_set_fpscr(CPU *c, uint32_t v) { c->fpscr = v & ~0x60000000u; }
 double gk_fres(double b) { return GK_FS(1.0 / b); }
 double gk_frsqrte(double b) { return 1.0 / sqrt(b); }
 void gk_dcbz(CPU *restrict c, uint32_t ea) { (void)c; for (int k = 0; k < 32; k += 8) MW64(ea + (uint32_t)k, 0); }
-void gk_dcbi(CPU *restrict c, uint32_t ea) { (void)c; wl(0x104, ea, 0); }
+void gk_dcbi(CPU *restrict c, uint32_t ea) { (void)c; (void)ea; }   /* a no-op, as in the runtime (cpu.c) */
 void gk_lswi(CPU *restrict c, int rd, uint32_t ea, uint32_t nb) {
     int r = (rd - 1) & 31;
     for (uint32_t k = 0; k < nb; k++) {
@@ -128,8 +142,22 @@ extern const stub_ent xt_stubs[];
 extern const int xt_nstubs;
 extern const uint32_t xt_savepoints[];
 static xa_result s_ana;
+static const uint8_t *guest_ptr(uint32_t a);
 /* the stubs change only volatile registers: no callee clobbers a saved one */
-static uint32_t no_clobbers(void *user, uint32_t target) { (void)user; (void)target; return 0; }
+static xs_summary *s_summ;          /* per function of s_ana (xs_summaries) */
+static int callsum(void *user, uint32_t target, xl_callsum *out) {
+    (void)user;
+    const xa_func *f = s_summ ? xa_find(&s_ana, target) : NULL;
+    if (!f) return 0;
+    xt_callsum_of(&s_summ[f - s_ana.funcs], out);
+    return 1;
+}
+static int stub_masks(uint32_t target, uint32_t *uc, uint32_t *w) {
+    const xa_func *f = s_summ ? xa_find(&s_ana, target) : NULL;
+    if (!f) return 0;
+    *uc = s_summ[f - s_ana.funcs].uc.g; *w = s_summ[f - s_ana.funcs].w.g;
+    return 1;
+}
 static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     (void)user;
     const xa_jt *j = xa_jumptable(&s_ana, bctr);
@@ -211,6 +239,11 @@ static int load_and_analyze(const char *dol_path, uint8_t *mem) {
         if (in.sec[k].data) memcpy(mem + (in.sec[k].addr & 0x01FFFFFFu), in.sec[k].data, in.sec[k].size);
     xa_run(&in, &s_ana);
     printf("analysis: %d functions, %d jump tables\n", s_ana.nfuncs, s_ana.njts);
+    if (!getenv("XT_NOSUMM")) {
+        s_summ = calloc((size_t)s_ana.nfuncs, sizeof *s_summ);
+        xs_sum_input si = { &s_ana, guest_ptr, xt_game_kind, NULL, NULL };
+        xs_summaries(&si, s_summ);
+    }
     return 0;
 }
 
@@ -329,6 +362,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     int states = argc > 2 ? atoi(argv[2]) : 8;
     uint32_t only = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 16) : 0;
+    int shard_i = 0, shard_n = 1;
+    if (getenv("XT_SHARD")) sscanf(getenv("XT_SHARD"), "%d/%d", &shard_i, &shard_n);
     int verbose = argc > 4;
     s_img = calloc(1, MEMSZ);
     uint8_t *ma = calloc(1, MEMSZ), *mb = calloc(1, MEMSZ);
@@ -365,7 +400,15 @@ int main(int argc, char **argv) {
         .fn_slow_r8 = (uint32_t)xl_slow_r8, .fn_slow_r16 = (uint32_t)xl_slow_r16, .fn_slow_r32 = (uint32_t)xl_slow_r32,
         .fn_slow_w8 = (uint32_t)xl_slow_w8, .fn_slow_w16 = (uint32_t)xl_slow_w16, .fn_slow_w32 = (uint32_t)xl_slow_w32,
     };
-    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .clobbers = no_clobbers, .jumptable = jumptable };
+    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .callsum = callsum, .jumptable = jumptable };
+    /* unread compare results are not stored: the fields a function may leave
+     * undefined (cr0, cr1, cr5-cr7) are compared only with XT_NOCRELIM=1 */
+    x.no_cr_elim = getenv("XT_NOCRELIM") != NULL;
+    x.no_mirror = getenv("XT_NOMIRROR") != NULL;
+    x.no_fpr_cache = getenv("XT_NOFPR") != NULL;
+    x.no_direct = getenv("XT_NODIRECT") != NULL;
+    uint8_t crmask[8] = { 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0 };
+    if (x.no_cr_elim) memset(crmask, 0xFF, 8);
     uint32_t *exec = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     size_t exec_n = 0;
 
@@ -378,6 +421,7 @@ int main(int argc, char **argv) {
     for (int ti = 0; ti < xt_ntests; ti++) {
         const test_fn *tf = &xt_tests[ti];
         if (only && tf->start != only) continue;
+        if (shard_n > 1 && ti % shard_n != shard_i) continue;   /* XT_SHARD=i/n */
         tried++;
         const xa_func *af = xa_find(&s_ana, tf->start);
         if (!af) { printf("%08X: not found by the analysis\n", tf->start); failed++; continue; }
@@ -425,7 +469,10 @@ int main(int argc, char **argv) {
             const char *what = NULL;
             if (rb == 2) what = "crash";
             else if (ra != rb || irq_a != irq_b) what = "different exit";
-            else if (memcmp(ca.r, cb.r, sizeof ca.r) || memcmp(ca.cr, cb.cr, sizeof ca.cr) || ca.lr != cb.lr ||
+            int crdiff = 0;
+            for (int f = 0; f < 8; f++) crdiff |= (ca.cr[f] ^ cb.cr[f]) & crmask[f];
+            if (what) {}
+            else if (memcmp(ca.r, cb.r, sizeof ca.r) || crdiff || ca.lr != cb.lr ||
                      ca.ctr != cb.ctr || ca.xer_ca != cb.xer_ca) what = "registers";
             else if (!fregs_eq(&ca, &cb) || ca.fpscr != cb.fpscr || memcmp(ca.gqr, cb.gqr, sizeof ca.gqr) ||
                      ca.msr != cb.msr || ca.reserve != cb.reserve || ca.reserve_addr != cb.reserve_addr ||

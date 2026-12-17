@@ -79,7 +79,7 @@ for b, ts in jts:
 print('    {0, 0, 0}};')
 EOF
 
-$CC -O2 -Wall -I"$ROOT/runtime/include" -I"$ROOT/xlate" \
+$CC -O2 -Wall -I"$ROOT/runtime/include" -I"$ROOT/xlate" -I"$HERE" \
     "$HERE/harness.c" "$ROOT/xlate/xlate.c" "$ROOT/xlate/ppc.c" "$ROOT/xlate/analyze.c" "$ROOT/xlate/rel.c" "$ROOT/xlate/summary.c" "$WORK/tests.c" "$WORK"/refobj/*.o \
     -static -Wl,--unresolved-symbols=ignore-all -lm -o "$WORK/harness"
 # REL modules the config lists (linked by the harness at their bases)

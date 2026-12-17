@@ -14,6 +14,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "ppc.h"
 
 /* runtime helpers the translated code calls (host addresses in xl_env.helper) */
 enum {
@@ -45,6 +46,18 @@ typedef struct {
     uint32_t helper[XH_COUNT];
 } xl_env;
 
+/* A call's register traffic. Translated functions keep r4-r11 and d8-d15
+ * (the C ABI's saved registers); d16-d31 are free across calls. */
+typedef struct xl_callsum {
+    uint32_t uc_g, w_g;           /* GPRs to store before the call / that may change */
+    uint64_t uc_l, w_l;           /* FPR lanes, the same (bit 2n: frN.ps0, 2n + 1: ps1) */
+} xl_callsum;
+
+/* Every translated function starts with a C entry (r0 = CPU, any r10/r11)
+ * that sets up r10 = guest RAM and r11 = CPU and calls the fast entry, the
+ * next instruction after it. Translated code calls each other's fast entry. */
+#define XL_CENTRY_WORDS 7
+
 typedef struct {
     uint32_t start, end;          /* guest function [start, end) */
     int unchecked;                /* loads/stores skip the hardware-register test */
@@ -58,10 +71,17 @@ typedef struct {
     /* what a call or jump to guest address addr becomes (XR_*); for XR_ABS
      * the return value is the host address to call */
     uint32_t (*resolve)(void *user, uint32_t addr, int *kind);
-    /* the ABI-saved GPRs (r2, r13, r14-r31) a known function may leave changed
-     * (summary.h); NULL: all of them. After a call only the volatile cached
-     * registers and these are reloaded, as the generated C does. */
-    uint32_t (*clobbers)(void *user, uint32_t target);
+    /* what a call to the function at `target` needs in the struct and may
+     * change there (summary.h), as the generated C uses it; 0: not known (a
+     * call then stores every cached register first and reloads all after) */
+    int (*callsum)(void *user, uint32_t target, struct xl_callsum *out);
+    int no_fpr_cache;             /* keep every FPR in the struct (for comparisons) */
+    int no_flag_fusion;           /* branch on the CR byte even right after a compare */
+    int no_cr_elim;               /* store every compare result (CR field), even unread ones */
+    int no_mirror;                /* write ps1 with every single-precision result at once */
+    int no_cold;                  /* tests: slow paths inline */
+    int no_direct;                /* tests: loads and stores through r0 / r1 */
+    int old_frame;                /* tests: every function pushes r3-r11 and sets r10/r11 itself */
     /* targets of the switch table at a bctr (sorted), or 0 if none is known */
     int (*jumptable)(void *user, uint32_t bctr, const uint32_t **targets);
     void *user;
@@ -73,6 +93,13 @@ typedef struct {
      * to patch once every function has its place (xl_patch) */
     struct xl_reloc { uint32_t at, target; } *relocs;
     size_t nrelocs, caprelocs;
+    /* profiling (tests under qemu, not the release): when prof_base is set, each
+     * basic block counts its runs in the uint32_t at prof_base + 4 * block, and
+     * prof lists every translated instruction with its block and code size */
+    uint32_t prof_base, nblocks;
+    struct xl_prof_ins { uint32_t guest, func, block; uint16_t op, words; } *prof;
+    size_t nprof, capprof;
+    size_t cold_words;            /* out-of-line words (slow paths) placed after epilogues so far */
 } xl_ctx;
 
 enum {
@@ -82,6 +109,11 @@ enum {
     XR_SAVEPOINT,                 /* OSSaveContext: if (GK_SAVEPOINT(c) == 0) f(c); f is called
                                    * at the host address returned, or through XR_DEFER if 0 */
 };
+
+/* what the translated code of one instruction reads and writes: guest GPRs,
+ * and FPR lanes (bit 2n: frN.ps0, bit 2n + 1: frN.ps1) */
+void xl_insn_gprs(const ppc_insn *i, uint32_t *rd, uint32_t *wr);
+void xl_insn_lanes(const ppc_insn *i, uint64_t *rd, uint64_t *wr);
 
 /* Patches the XR_DEFER sites in code placed at host address `base`;
  * host_of(target) gives each target's host address (ARM code). */

@@ -15,6 +15,7 @@
 #include "../../../xlate/analyze.h"
 #include "../../../xlate/rel.h"
 #include "../../../xlate/summary.h"
+#include "../../../xlate/ppc.h"
 #include "../../../xlate/xlate.h"
 #include <setjmp.h>
 #include <stdio.h>
@@ -156,7 +157,7 @@ static const struct { const char *name; void *fn; int orig; } k_hle[] = {
 
 /* ---- translation */
 
-typedef struct { uint32_t addr; void *fn; int orig, abi; } hook;
+typedef struct { uint32_t addr; void *fn; int orig, abi; const char *name; } hook;
 typedef struct {
     xa_input in;
     xa_result ana;
@@ -165,7 +166,7 @@ typedef struct {
     const uint32_t (*unchecked)[2];
     int nunchecked;
     uint32_t *host;               /* per function: word offset of its entry (translated or thunk) */
-    uint32_t *clob;               /* per function: saved GPRs it may change (summary.h) */
+    xs_summary *summ;             /* per function: what a call to it reads and changes (summary.h) */
 } xl_state;
 static xl_state S;
 
@@ -196,20 +197,37 @@ static uint32_t resolve(void *user, uint32_t addr, int *kind) {
     *kind = func_index(addr) >= 0 ? XR_DEFER : XR_UNKNOWN;
     return 0;
 }
-static uint32_t clobbers(void *user, uint32_t target) {
+/* FPR masks (ps0, ps1) -> the translator's lanes (bit 2n, 2n + 1) */
+static uint64_t lanes_of(uint32_t f0, uint32_t f1) {
+    uint64_t l = 0;
+    for (int n = 0; n < 32; n++) l |= (uint64_t)(f0 >> n & 1) << (2 * n) | (uint64_t)(f1 >> n & 1) << (2 * n + 1);
+    return l;
+}
+static int callsum(void *user, uint32_t target, xl_callsum *out) {
     (void)user;
     int k = func_index(target);
-    return k >= 0 ? S.clob[k] : XS_NONVOL_GPR;
+    if (k < 0 || !S.summ) return 0;
+    const xs_summary *s = &S.summ[k];
+    out->uc_g = s->uc.g; out->w_g = s->w.g;
+    out->uc_l = lanes_of(s->uc.f0, s->uc.f1); out->w_l = lanes_of(s->w.f0, s->w.f1);
+    return 1;
 }
-static int hooked_fn(void *user, uint32_t start) {
+/* what host code replaces a function, for the summaries (codegen.py's
+ * HLE_EXACT: the registers these hooks read and leave changed) */
+static int summary_kind(void *user, uint32_t start, xs_regs *u, xs_regs *w) {
     (void)user;
+    for (int k = 0; k < xl_cfg.nsavepoints; k++) if (xl_cfg.savepoints[k] == start) return XS_CTX_SAVE;
     const hook *h = hook_at(start);
-    return h && !h->abi;
-}
-static int savepoint_fn(void *user, uint32_t addr) {
-    (void)user;
-    for (int k = 0; k < xl_cfg.nsavepoints; k++) if (xl_cfg.savepoints[k] == addr) return 1;
-    return 0;
+    if (!h) return XS_PLAIN;
+    static const struct { const char *name; uint32_t u, w; } exact[] = {
+        { "hle_memmove", 0x78, 0x70 }, { "hle_fill_mem", 0x38, 0 },
+        { "hle_vid_mc_copy", 0x78, 0 }, { "hle_vid_mc_h", 0x78, 0 }, { "hle_vid_mc_v", 0x78, 0 },
+        { "hle_vid_mc_hv", 0x78, 0 }, { "hle_vid_mc_blocks", 0x78, 0 },
+    };
+    for (size_t j = 0; j < sizeof exact / sizeof exact[0]; j++)
+        if (!strcmp(h->name, exact[j].name)) { *u = (xs_regs){ exact[j].u, 0, 0 }; *w = (xs_regs){ exact[j].w, 0, 0 }; return XS_EXACT; }
+    if (!strcmp(h->name, "hle_OSLoadContext")) return XS_CTX_LOAD;
+    return h->abi ? XS_HOOK_ABI : XS_HOOK;
 }
 static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     (void)user;
@@ -219,6 +237,14 @@ static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     return j->n;
 }
 static uint32_t s_code_base;
+/* host code address -> guest function, for the loop sampler (hw.c) */
+static uint32_t *s_fn_host, s_fn_end;      /* per function: its C entry; the end of the functions' code */
+uint32_t xl_guest_of_host(uintptr_t pc) {
+    if (!s_fn_host || pc < s_fn_host[0] || pc >= s_fn_end) return 0;
+    int lo = 0, hi = S.ana.nfuncs - 1;
+    while (lo < hi) { int mid = (lo + hi + 1) / 2; if (s_fn_host[mid] <= pc) lo = mid; else hi = mid - 1; }
+    return S.ana.funcs[lo].start;
+}
 static uint32_t host_of(void *user, uint32_t target) {
     (void)user;
     int k = func_index(target);
@@ -235,9 +261,34 @@ static void add_hooks(const xl_hook_cfg *h, int n) {
         size_t j = 0;
         while (j < sizeof k_hle / sizeof k_hle[0] && (strlen(k_hle[j].name) != len || strncmp(k_hle[j].name, h[k].name, len))) j++;
         if (j == sizeof k_hle / sizeof k_hle[0]) { host_log("translator: no host function %s", h[k].name); continue; }
-        S.hooks[S.nhooks++] = (hook){ h[k].addr, k_hle[j].fn, k_hle[j].orig, at && !strcmp(at, "@abi") };
+        S.hooks[S.nhooks++] = (hook){ h[k].addr, k_hle[j].fn, k_hle[j].orig, at && !strcmp(at, "@abi"), k_hle[j].name };
     }
 }
+/* XL_PROFILE=file (tests under qemu): basic-block counters, written out at
+ * exit as one line per translated instruction (guest address, function,
+ * opcode, ARM words, runs); XL_PROF_FROM=n counts from frame n only */
+static uint32_t *s_prof_cnt, *s_prof_base_snap;
+static xl_ctx *s_prof_x;
+#define XL_PROF_BLOCKS (1u << 20)
+void xl_prof_frame(int frame) {
+    static int from = -2;
+    if (from == -2) from = getenv("XL_PROF_FROM") ? atoi(getenv("XL_PROF_FROM")) : -1;
+    if (!s_prof_cnt || frame != from) return;
+    s_prof_base_snap = (uint32_t *)malloc(XL_PROF_BLOCKS * 4);
+    memcpy(s_prof_base_snap, s_prof_cnt, XL_PROF_BLOCKS * 4);
+    host_log("translator: profile from frame %d", frame);
+}
+static void prof_dump(void) {
+    FILE *f = fopen(getenv("XL_PROFILE"), "w");
+    if (!f || !s_prof_x) return;
+    for (size_t k = 0; k < s_prof_x->nprof; k++) {
+        const struct xl_prof_ins *p = &s_prof_x->prof[k];
+        uint32_t n = s_prof_cnt[p->block] - (s_prof_base_snap ? s_prof_base_snap[p->block] : 0);
+        if (n) fprintf(f, "%08x %08x %s %u %u\n", (unsigned)p->guest, (unsigned)p->func, ppc_op_name(p->op), (unsigned)p->words, (unsigned)n);
+    }
+    fclose(f);
+}
+
 static void emit_word(xl_ctx *x, uint32_t w) {
     if (x->n == x->cap) { x->cap = x->cap ? x->cap * 2 : 4096; x->code = (uint32_t *)realloc(x->code, x->cap * 4); }
     x->code[x->n++] = w;
@@ -275,9 +326,9 @@ int xl_boot_translate(uint32_t dol_off) {
     }
 
     xa_run(&S.in, &S.ana);
-    S.clob = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
-    xs_input xi = { &S.ana, guest_ptr, hooked_fn, savepoint_fn, NULL };
-    xs_clobbers(&xi, S.clob);
+    S.summ = (xs_summary *)calloc((size_t)S.ana.nfuncs + 1, sizeof *S.summ);
+    xs_sum_input si = { &S.ana, guest_ptr, summary_kind, NULL, NULL };
+    xs_summaries(&si, S.summ);
     uint64_t t1 = host_time_us();
     host_log("translator: %d functions, %d jump tables (%u ms)", S.ana.nfuncs, S.ana.njts, (unsigned)((t1 - t0) / 1000));
 
@@ -304,8 +355,25 @@ int xl_boot_translate(uint32_t dol_off) {
             [XH_savepoint] = (uint32_t)gk_savepoint, [XH_setjmp] = XL_SETJMP_FN,
         },
     };
-    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .clobbers = clobbers, .jumptable = jumptable };
+    static xl_ctx x;
+    x = (xl_ctx){ .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .callsum = callsum, .jumptable = jumptable };
+    /* test switches (comparisons under qemu): each turns one optimisation off */
+    if (getenv("XL_NOFPR")) x.no_fpr_cache = 1;
+    if (getenv("XL_NOFLAGS")) x.no_flag_fusion = 1;
+    if (getenv("XL_NOCRELIM")) x.no_cr_elim = 1;
+    if (getenv("XL_NOSUMM")) x.callsum = NULL;
+    if (getenv("XL_NOMIRROR")) x.no_mirror = 1;
+    if (getenv("XL_NOCOLD")) x.no_cold = 1;
+    if (getenv("XL_NODIRECT")) x.no_direct = 1;
+    if (getenv("XL_OLDFRAME")) x.old_frame = 1;
+    if (getenv("XL_PROFILE")) {
+        s_prof_cnt = (uint32_t *)calloc(XL_PROF_BLOCKS, 4);
+        x.prof_base = (uint32_t)s_prof_cnt;
+        s_prof_x = &x;
+        atexit(prof_dump);
+    }
     S.host = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+    uint32_t *centry = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);   /* C entry (table, @orig) */
     long *entry = (long *)calloc((size_t)S.ana.nfuncs + 1, sizeof *entry);
     int refused = 0;
     for (int k = 0; k < S.ana.nfuncs; k++) {
@@ -321,9 +389,13 @@ int xl_boot_translate(uint32_t dol_off) {
             emit_word(&x, 0xE12FFF1Cu);                                  /* bx r12 */
             emit_word(&x, f->start);
             emit_word(&x, (uint32_t)untranslated);
+            S.host[k] = centry[k] = (uint32_t)entry[k];
+            continue;
         }
-        S.host[k] = (uint32_t)entry[k];
+        centry[k] = (uint32_t)entry[k];
+        S.host[k] = (uint32_t)entry[k] + XL_CENTRY_WORDS;            /* calls from translated code */
     }
+    size_t fn_words = x.n;
     /* hooked functions: the table entry (and every call) goes to a thunk that
      * calls the host version, with the translated original for @orig hooks */
     size_t lit_at[64];
@@ -337,14 +409,14 @@ int xl_boot_translate(uint32_t dol_off) {
             emit_word(&x, 0xE59FC004u);                                  /* ldr r12, [pc, #4]: the host function */
             emit_word(&x, 0xE12FFF1Cu);                                  /* bx r12 */
             lit_at[h] = x.n;
-            emit_word(&x, (uint32_t)entry[k]);                           /* patched below: word offset -> address */
+            emit_word(&x, centry[k]);                                    /* patched below: word offset -> address */
             emit_word(&x, (uint32_t)S.hooks[h].fn);
         } else {
             emit_word(&x, 0xE59FC000u);                                  /* ldr r12, [pc] */
             emit_word(&x, 0xE12FFF1Cu);                                  /* bx r12 */
             emit_word(&x, (uint32_t)S.hooks[h].fn);
         }
-        S.host[k] = at;
+        S.host[k] = centry[k] = at;
     }
     uint64_t t2 = host_time_us();
 
@@ -358,12 +430,16 @@ int xl_boot_translate(uint32_t dol_off) {
     memcpy(mem, x.code, bytes);
     host_exec_write_end(mem, bytes);
 
+    s_fn_host = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+    for (int k = 0; k < S.ana.nfuncs; k++) s_fn_host[k] = s_code_base + 4 * (uint32_t)entry[k];
+    s_fn_end = s_code_base + 4 * (uint32_t)fn_words;
     gk_func_table = (gk_func_entry *)calloc((size_t)S.ana.nfuncs + 1, sizeof *gk_func_table);
     for (int k = 0; k < S.ana.nfuncs; k++)
-        gk_func_table[k] = (gk_func_entry){ S.ana.funcs[k].start, (gk_func)(void *)(mem + 4 * S.host[k]) };
+        gk_func_table[k] = (gk_func_entry){ S.ana.funcs[k].start, (gk_func)(void *)(mem + 4 * centry[k]) };
     gk_func_count = (uint32_t)S.ana.nfuncs;
     host_log("translator: %u KB of ARM code, translated in %u ms, %u ms in all%s", (unsigned)(bytes >> 10),
              (unsigned)((t2 - t1) / 1000), (unsigned)((host_time_us() - t0) / 1000), refused ? " (some functions refused)" : "");
-    free(x.code); free(x.relocs); free(entry);
+    if (x.nblocks > XL_PROF_BLOCKS) host_fatal("translator: profile has %u blocks", (unsigned)x.nblocks);
+    free(x.code); free(x.relocs); free(entry); free(centry);
     return 1;
 }
