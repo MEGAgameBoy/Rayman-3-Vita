@@ -236,6 +236,15 @@ def main(argv=None):
             t.write('    {0, 0, 0, 0, 0, 0, ""},\n')
         t.write('};\n')
 
+    # function bounds for the on-device translator's tests (xlate/test)
+    with open(os.path.join(args.outdir, 'functions.txt'), 'w') as fl:
+        for a in sorted(funcs):
+            f = funcs[a]
+            unchecked = any(lo <= a < hi for lo, hi in cfg.get('unchecked', ())) and not os.environ.get('GK_NO_UNCHECKED')
+            fl.write(f'{f.start:08X} {f.end:08X} {len(f.addrs)} {len(f.chunks)} {int(unchecked)} {int(a in hooks)}\n')
+    with open(os.path.join(args.outdir, 'jumptables.txt'), 'w') as fl:
+        for b in sorted(ana.jumptables):
+            fl.write(f'{b:08X} ' + ' '.join(f'{t:08X}' for t in ana.jumptables[b].targets) + '\n')
     with open(os.path.join(args.outdir, 'report.txt'), 'w') as r:
         r.write(f'input: {args.input}\nsha1: {sha1}\nentry: {img.entry:08X}\n')
         for s in img.sections:

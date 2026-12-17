@@ -43,7 +43,8 @@ set(R3V_RUNTIME
 # generated code is large: build it with lighter optimisation and no warnings
 add_library(r3v_gen STATIC ${R3V_GEN_SOURCES})
 target_include_directories(r3v_gen PUBLIC runtime/include ${R3V_GEN})
-target_compile_options(r3v_gen PRIVATE -O2 -w -fno-strict-aliasing)
+set(R3V_GEN_OPT "-O2" CACHE STRING "optimisation level for the generated code")
+target_compile_options(r3v_gen PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing)
 
 add_library(r3v_runtime STATIC ${R3V_RUNTIME})
 target_include_directories(r3v_runtime PUBLIC runtime/include)
