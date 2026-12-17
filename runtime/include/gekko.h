@@ -64,6 +64,16 @@ typedef void (*gk_func)(CPU* restrict c);
 typedef struct { uint32_t addr; gk_func fn; } gk_func_entry;
 /* A REL module recompiled at a fixed address: matched when the game links it */
 typedef struct { uint32_t id, size, fnv, base, bss, bss_size; const char *name; } gk_rel_entry;
+#ifdef R3V_XLATE
+/* self-translating build (runtime/src/gc/xl_boot.c): filled at boot from the
+ * player's disc and the game's config */
+extern uint32_t gk_rel_count;
+extern gk_rel_entry gk_rel_table[];
+extern gk_func_entry *gk_func_table;
+extern uint32_t gk_func_count;
+extern uint32_t gk_image_entry, gk_image_bss_addr, gk_image_bss_size;
+extern char gk_image_sha1[];
+#else
 extern const uint32_t gk_rel_count;
 extern const gk_rel_entry gk_rel_table[];
 
@@ -71,6 +81,7 @@ extern const gk_func_entry gk_func_table[];
 extern const uint32_t gk_func_count;
 extern const uint32_t gk_image_entry, gk_image_bss_addr, gk_image_bss_size;
 extern const char gk_image_sha1[];
+#endif
 
 /* Summary overflow in compare results. GK_NO_SO: the program never sets SO (no
  * OE-form instructions), so compares skip reading it. */

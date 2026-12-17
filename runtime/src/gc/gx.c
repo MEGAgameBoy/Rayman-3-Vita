@@ -1070,15 +1070,16 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
 #define XFB_SLOTS 4
 
 static int s_gxt_on;                        /* commands run on the GX thread (end of file) */
-#ifdef R3V_HAVE_GL
 volatile int gx_phase;                       /* diagnostics: what the GX thread is doing (stall report) */
 static void vw_state(char *buf, size_t n);
+#ifdef R3V_HAVE_GL
 #include "gx_gl.inc"
 void gl_upload_entry_ext(tex_entry *e) { host_gl_acquire(); gl_upload_entry(e); }
 void gl_draw_primitive_ext(int prim, const svtx *vs, int count) { gl_draw_primitive(prim, vs, count); }
 void gx_gl_thread_switch(void) { if (s_gl && !s_gxt_on) { gl_flush(); host_gl_release(); } }
 #else
 void gx_gl_thread_switch(void) {}
+uint32_t gx_efb_copies;
 #endif
 
 /* XFB model. The real XFB holds YUYV that the VI scans out. Here an EFB->XFB

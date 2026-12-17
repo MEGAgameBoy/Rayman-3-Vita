@@ -1117,3 +1117,47 @@ the vertex preparation runs on the GX thread alone. R3V_GL_XF=0 is the default
 again. The Vita log's first line now names the source commit (R3V_VERSION,
 read by CMake at configure time), since an incremental build can keep an older
 build date.
+
+## Round fifteen: the self-translating VPK
+
+A release VPK can't hold the generated C (it is the game's code), and the Vita has no
+C compiler. So the release build (`cmake -DR3V_XLATE=ON`) carries a translator
+instead. It turns `main.dol` and `vid_dll.rel` from the player's disc into ARM
+machine code at boot.
+
+- `xlate/analyze.c` is a C port of `tools/gekkorecomp/analyze.py`, quirks included.
+  On GRHP41 it finds the same 8396 functions (start, end, reachable instructions,
+  chunks) and the same 152 jump tables as the Python version (`xlate/test/analyze_test.c`).
+- `xlate/rel.c` ports `binfile.py`'s DOL loading and REL linking. `xl_boot.c` places the
+  modules the way `prepare_game.py` does: below the BI2 copy, packed downwards.
+- `xlate/xlate.c` translates one function at a time into A32 code and keeps the
+  generated C's conventions: `void f(CPU *c)`, with guest registers in the struct at
+  calls. Register use: r11 holds the CPU, r10 the guest RAM base, and r4-r9 hold six
+  guest GPRs per function, chosen by use count.
+  - Loads and stores pick checked or unchecked access exactly as the generated C does:
+    the unchecked ranges, plus r1/r2/r13 D-form accesses.
+  - Floating point follows the Vita build's `GK_FAST_FP` semantics: VFP double
+    operations, `vcvt` round trips for single precision, and two roundings for
+    multiply-add.
+  - Paired singles use the same operations per lane. Quantized loads and stores take the
+    float GQR types inline and call the runtime for the others.
+  - Calls to translated functions are `bl`s, patched once every function has its place.
+    Hooks go through small thunks; the `@orig` ones pass the translated original.
+  - `OSSaveContext` call sites call `gk_savepoint` and `setjmp` directly from the
+    translated frame.
+- Checks:
+  - `xlate/test` runs every function, translated and as generated C compiled for ARM,
+    under qemu-arm from random states. Every guest call goes to a logging stub, and the
+    interrupt check ends loops at a random count.
+  - All 8263 contiguous functions match (registers, FPRs, memory, hardware writes, pipe
+    data, call log), apart from NaN signs and payloads, which C leaves unspecified. The
+    chunked ones are in the analysis-driven run.
+  - End to end: the self-translating runtime, cross-built for ARM Linux (software
+    renderer), runs under qemu-arm. With the level-1 pad script, frames 0-800 (dumped
+    every 50) are identical to a desktop build of the generated C (`GK_FAST_FP`, no
+    fused multiply-add).
+- Boot cost under qemu: analysis 0.8 s and translation 0.3 s, giving 12 MB of ARM code.
+  No cache is needed.
+- Not yet: speed. The translated code keeps FPRs in the struct, writes every compare
+  result to its CR byte, and caches only six GPRs. GCC's -O2 build of the generated C
+  is faster. Next: FPRs in VFP registers, compare-and-branch fusion, more GPRs.

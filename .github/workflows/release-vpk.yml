@@ -1,0 +1,52 @@
+# Builds the release VPK: the self-translating build, which holds no game code
+# or data (it translates main.dol from the player's own disc on the Vita).
+# Every push to main leaves the VPK as a build artifact; pushing a tag v*
+# publishes it as a GitHub release, with the PC builders for personal builds.
+name: Release VPK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  vpk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-pyelftools cmake ninja-build git curl make bzip2 xz-utils
+
+      - name: VitaSDK cache
+        uses: actions/cache@v4
+        with:
+          path: ~/vitasdk
+          key: vitasdk-${{ runner.os }}-${{ hashFiles('scripts/vita_deps.sh') }}
+
+      - name: Build the VPK
+        run: bash scripts/build_release_vpk.sh build-release
+
+      - name: Keep the VPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rayman3Vita-vpk
+          path: build-release/Rayman3Vita.vpk
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=docs/release_notes.md
+          [ -f "$notes" ] || { echo "Rayman 3 Vita $GITHUB_REF_NAME" > /tmp/notes.md; notes=/tmp/notes.md; }
+          gh release create "$GITHUB_REF_NAME" build-release/Rayman3Vita.vpk build_vpk_windows.bat build_vpk_linux.sh \
+            --title "Rayman 3 Vita $GITHUB_REF_NAME" --notes-file "$notes"

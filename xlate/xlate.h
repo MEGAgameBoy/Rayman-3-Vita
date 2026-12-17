@@ -26,6 +26,7 @@ enum {
     XH_psq_l, XH_psq_st,          /* void (CPU *, int reg, uint32_t ea, int w, int i): quantized (non-float) types */
     XH_lswi, XH_stswi,            /* void (CPU *, int reg, uint32_t ea, uint32_t n) */
     XH_read64, XH_write64,        /* uint64_t (uint32_t ea); void (uint32_t ea, uint64_t v): slow 64-bit accesses */
+    XH_savepoint, XH_setjmp,      /* void *gk_savepoint(CPU *, uint32_t ctx); int setjmp(jmp_buf) */
     XH_COUNT
 };
 
@@ -47,14 +48,16 @@ typedef struct {
 typedef struct {
     uint32_t start, end;          /* guest function [start, end) */
     int unchecked;                /* loads/stores skip the hardware-register test */
+    const uint32_t *addrs;        /* its reachable instructions, sorted (analyze.h); */
+    int naddrs;                   /* NULL: every word of [start, end) */
 } xl_func;
 
 typedef struct {
     const xl_env *env;
     const uint8_t *(*guest_ptr)(uint32_t addr);   /* big-endian code words of the image */
-    /* host address of the code for the guest function at addr, 0 if there is
-     * none (the call goes through gk_call), 1 to refuse (a savepoint) */
-    uint32_t (*resolve)(void *user, uint32_t addr);
+    /* what a call or jump to guest address addr becomes (XR_*); for XR_ABS
+     * the return value is the host address to call */
+    uint32_t (*resolve)(void *user, uint32_t addr, int *kind);
     /* targets of the switch table at a bctr (sorted), or 0 if none is known */
     int (*jumptable)(void *user, uint32_t bctr, const uint32_t **targets);
     void *user;
@@ -62,7 +65,23 @@ typedef struct {
     size_t n, cap;
     const char *error;            /* why the last function was refused */
     uint32_t error_addr;
+    /* XR_DEFER call sites: bl/b at code[at] to the guest function `target`,
+     * to patch once every function has its place (xl_patch) */
+    struct xl_reloc { uint32_t at, target; } *relocs;
+    size_t nrelocs, caprelocs;
 } xl_ctx;
+
+enum {
+    XR_UNKNOWN,                   /* not a function start: gk_call / gk_jump at run time */
+    XR_ABS,                       /* call the host address returned */
+    XR_DEFER,                     /* a function translated into the same code: bl, patched later */
+    XR_SAVEPOINT,                 /* OSSaveContext: if (GK_SAVEPOINT(c) == 0) f(c); f is called
+                                   * at the host address returned, or through XR_DEFER if 0 */
+};
+
+/* Patches the XR_DEFER sites in code placed at host address `base`;
+ * host_of(target) gives each target's host address (ARM code). */
+void xl_patch(xl_ctx *ctx, uint32_t *code, uint32_t base, uint32_t (*host_of)(void *user, uint32_t target), void *user);
 
 /* Translates one function and appends it to ctx->code. Returns the word
  * offset of its entry, or -1 (ctx->error says why: an instruction or a

@@ -54,6 +54,14 @@ void     host_gl_swap(void);
 /* Interleaved signed 16-bit stereo, host endian. */
 void     host_audio_push(const int16_t *samples, int frames, int rate);
 
+/* Executable memory for the translator (R3V_XLATE builds): host_exec_alloc
+ * returns a block the runtime fills between host_exec_write_begin and
+ * host_exec_write_end (which makes the new code visible to the CPU), or NULL
+ * when the host cannot run generated code. */
+void    *host_exec_alloc(size_t size);
+void     host_exec_write_begin(void);
+void     host_exec_write_end(void *addr, size_t size);
+
 /* Game data: the user's own disc image (ISO/GCM). */
 const char *host_disc_path(void);
 const char *host_save_dir(void);

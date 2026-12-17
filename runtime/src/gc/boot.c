@@ -99,6 +99,13 @@ static void index_fst(const uint8_t *fst, uint32_t fst_size) {
     #undef FW
 }
 
+/* the i-th file of the disc's file table (0 past the end) */
+int gc_disc_file(int i, const char **path, uint32_t *off, uint32_t *size) {
+    if (i < 0 || i >= s_nfiles) return 0;
+    *path = s_files[i].path; *off = s_files[i].off; *size = s_files[i].size;
+    return 1;
+}
+
 const char *gc_disc_file_at(uint64_t off, uint32_t *rel) {
     for (int i = 0; i < s_nfiles; i++)
         if (off >= s_files[i].off && off < (uint64_t)s_files[i].off + s_files[i].size) {
@@ -127,7 +134,9 @@ static void sha1_block(sha1_ctx *s, const uint8_t *p) {
     }
     s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
 }
-static void sha1(const uint8_t *data, size_t len, char hex[41]) {
+void gc_sha1(const uint8_t *data, size_t len, char hex[41]);
+#define sha1 gc_sha1
+void gc_sha1(const uint8_t *data, size_t len, char hex[41]) {
     sha1_ctx s = { { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 }, 0, { 0 } };
     size_t i = 0;
     for (; i + 64 <= len; i += 64) sha1_block(&s, data + i);
@@ -176,7 +185,14 @@ static int load_dol_from_disc(uint32_t dol_off, uint32_t *entry) {
     return 1;
 }
 
+#ifdef R3V_XLATE
+#include "xl_game.h"
+#endif
+
 int gc_boot(const char *disc_path) {
+#ifdef R3V_XLATE
+    xl_boot_prepare();
+#endif
     gc_mem_init();
     gc_hw_init();
     gx_init();
@@ -191,6 +207,9 @@ int gc_boot(const char *disc_path) {
     uint32_t entry;
     int r = load_dol_from_disc(dol_off, &entry);
     if (r <= 0) return 0;
+#ifdef R3V_XLATE
+    gk_image_entry = entry;
+#endif
     if (entry != gk_image_entry) { host_log("DOL entry mismatch"); return 0; }
 
     /* FST and BI2 at the top of MEM1, as the apploader leaves them */
@@ -201,6 +220,10 @@ int gc_boot(const char *disc_path) {
     index_fst(gk_mem + (fst_addr & 0x01FFFFFF), fst_size);
     uint32_t bi2_addr = (fst_addr - 0x2000) & ~31u;
     gc_disc_read(0x440, gk_mem + (bi2_addr & 0x01FFFFFF), 0x2000);
+#ifdef R3V_XLATE
+    /* the REL modules on the disc, then main.dol and them to ARM code */
+    if (!xl_boot_rels(fst_addr) || !xl_boot_translate(dol_off)) return 0;
+#endif
 
     gc_disc_read(0, gk_mem, 0x20);                 /* disc ID at 0x80000000 */
     MW32(0x80000020u, 0x0D15EA5Eu);                /* booted from disc */

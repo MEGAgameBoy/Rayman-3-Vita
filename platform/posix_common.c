@@ -120,3 +120,13 @@ host_thread *host_helper_create_hi(void (*fn)(void *), void *arg, uint32_t stack
 }
 
 void *host_alloc_guest_ram(uint32_t size) { return calloc(1, size); }
+
+/* Executable memory for the translator (ARM hosts: a Linux ARM build under
+ * qemu-arm runs the self-translating runtime for tests) */
+#include <sys/mman.h>
+void *host_exec_alloc(size_t size) {
+    void *p = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+void host_exec_write_begin(void) {}
+void host_exec_write_end(void *addr, size_t size) { __builtin___clear_cache((char *)addr, (char *)addr + size); }

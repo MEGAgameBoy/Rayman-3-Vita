@@ -51,6 +51,31 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
   libgles-dev`); without them the desktop build uses the software renderer
 - Your own Rayman 3 GameCube disc image as an ISO/GCM
 
+## The release VPK (nothing to build)
+
+The release VPK holds no game code and no game data, so it can be shared. When it
+starts, it reads `main.dol` from your own disc image and translates the game's PowerPC
+code to ARM code in memory. This takes about a second at each start (`xlate/`: the
+same function discovery as the PC builder, then a PowerPC-to-ARM translator). Then the
+game runs on the same runtime as a personal build.
+
+1. Install `Rayman3Vita.vpk` from the
+   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest) with VitaShell.
+2. Put your disc image at `ux0:data/r3vita/disc.iso` (GRHP41, the 5-language PAL
+   version: the translator checks `main.dol` against `config/GRHP41.toml`).
+3. For the GPU renderer, put `libshacccg.suprx` from your own Vita in `ur0:data/` (see
+   below).
+
+It is built by GitHub Actions from this repository
+(`.github/workflows/release-vpk.yml`, `scripts/build_release_vpk.sh`), with no disc
+involved. A personal build (below) is still faster for now: the generated C is
+compiled with GCC, while the translator's code is not tuned yet. How the translator is
+checked: `xlate/test` runs every game function both ways under qemu-arm from random
+states. The two ways are the translator's ARM code and the generated C compiled for
+ARM. The test compares registers, memory, hardware writes and graphics data. Then the
+whole game runs under qemu-arm with the translator, and its frames are compared with a
+desktop build of the generated C.
+
 ## Building for your copy of the game
 
 ### On Windows: drag and drop

@@ -66,6 +66,8 @@ int      gc_disc_open(const char *path);
 int      gc_disc_read(uint64_t off, void *dst, uint32_t len);
 uint32_t gc_disc_u32(uint64_t off);
 void     gc_disc_game_id(char out[7]);
+int      gc_disc_file(int i, const char **path, uint32_t *off, uint32_t *size);
+void     gc_sha1(const uint8_t *data, size_t len, char hex[41]);
 
 /* ---- graphics */
 void     gx_init(void);

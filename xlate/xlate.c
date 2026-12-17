@@ -203,9 +203,19 @@ static void add_fixup(T *t, int insn, int kind) {
     if (t->nfx == t->capfx) { t->capfx = t->capfx ? t->capfx * 2 : 64; t->fx = realloc(t->fx, (size_t)t->capfx * sizeof *t->fx); }
     t->fx[t->nfx++] = (fixup){ t->x->n, insn, kind };
 }
+/* index of a guest address among the function's instructions, -1 if outside */
 static int insn_index(T *t, uint32_t addr) {
-    if (addr < t->f->start || addr >= t->f->end || (addr & 3)) return -1;
-    return (int)((addr - t->f->start) >> 2);
+    if (!t->f->addrs) {
+        if (addr < t->f->start || addr >= t->f->end || (addr & 3)) return -1;
+        return (int)((addr - t->f->start) >> 2);
+    }
+    int lo = 0, hi = t->n - 1;
+    while (lo <= hi) {
+        int m = (lo + hi) >> 1;
+        if (t->ins[m].addr == addr) return m;
+        if (t->ins[m].addr < addr) lo = m + 1; else hi = m - 1;
+    }
+    return -1;
 }
 /* condition of a bc on the CR (bo & 0x10 clear): test bit, leave flags so that
  * "taken" is C_NE (bit set wanted) or C_EQ */
@@ -214,12 +224,20 @@ static int cr_cond(T *t, int bo, int bi) {
     emit(t, a32_dp_i(C_AL, DP_TST, 1, 0, R3, a32_imm(1u << (3 - (bi & 3)))));
     return (bo & 8) ? C_NE : C_EQ;
 }
-/* the generated C's is_poll_loop: lwz/lhz/lbz rX,d(r2|r13); cmp(l)i rX,0; branch back */
+/* the generated C's is_poll_loop: lwz/lhz/lbz rX,d(r2|r13); cmp(l)i rX,0; a
+ * branch back to the load from the instruction right after them */
+static uint32_t word_at(T *t, uint32_t addr) {
+    const uint8_t *p = t->x->guest_ptr(addr);
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
 static int is_poll_loop(T *t, int k, int tk) {
-    if (k != tk + 2) return 0;
-    const ppc_insn *a = &t->ins[tk], *b = &t->ins[tk + 1];
-    if ((a->op != OP_lwz && a->op != OP_lhz && a->op != OP_lbz) || (a->a != 2 && a->a != 13)) return 0;
-    return (b->op == OP_cmpli || b->op == OP_cmpi) && b->a == a->d && b->imm == 0;
+    uint32_t target = t->ins[tk].addr;
+    if (t->ins[k].addr != target + 8) return 0;
+    ppc_insn a, b;
+    ppc_decode(word_at(t, target), target, &a);
+    ppc_decode(word_at(t, target + 4), target + 4, &b);
+    if ((a.op != OP_lwz && a.op != OP_lhz && a.op != OP_lbz) || (a.a != 2 && a.a != 13)) return 0;
+    return (b.op == OP_cmpli || b.op == OP_cmpi) && b.a == a.d && b.imm == 0;
 }
 static void spill_all(T *t) { for (int g = 0; g < 32; g++) if (t->host[g] >= 0 && (t->written >> g & 1)) str_c(t, t->host[g], OFF_R(g)); }
 static void reload_all(T *t) { for (int g = 0; g < 32; g++) if (t->host[g] >= 0) ldr_c(t, t->host[g], OFF_R(g)); }
@@ -339,25 +357,60 @@ static void load_ea(T *t, int rd) { emit(t, a32_ldst_i(C_AL, 1, 0, rd, SP, 0)); 
 
 /* ---------------------------------------------------------------- calls */
 
+static void add_reloc(T *t, uint32_t target) {
+    xl_ctx *x = t->x;
+    if (x->nrelocs == x->caprelocs) {
+        x->caprelocs = x->caprelocs ? x->caprelocs * 2 : 4096;
+        x->relocs = realloc(x->relocs, x->caprelocs * sizeof *x->relocs);
+    }
+    x->relocs[x->nrelocs++] = (struct xl_reloc){ (uint32_t)x->n, target };
+}
+static uint32_t resolve(T *t, uint32_t target, int *kind) {
+    *kind = XR_UNKNOWN;
+    return t->x->resolve ? t->x->resolve(t->x->user, target, kind) : 0;
+}
+/* the call itself, registers already in the struct and r0 = c */
+static void emit_call(T *t, uint32_t target, int kind, uint32_t host) {
+    if (kind == XR_DEFER) { add_reloc(t, target); emit(t, a32_bl(C_AL, 0)); }
+    else if (kind == XR_ABS) call_abs(t, host);
+    else { mov32(t, R1, target); call_abs(t, t->x->env->fn_call); }
+}
 /* call guest function `target` with the registers in the struct; LR set by the caller */
 static void call_guest(T *t, uint32_t target) {
-    uint32_t host = t->x->resolve ? t->x->resolve(t->x->user, target) : 0;
-    if (host == 1) { refuse(t, "call to a savepoint", target); return; }
+    int kind;
+    uint32_t host = resolve(t, target, &kind);
     spill_all(t);
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
-    if (host) call_abs(t, host);
-    else { mov32(t, R1, target); call_abs(t, t->x->env->fn_call); }
+    if (kind == XR_SAVEPOINT) {
+        /* if (setjmp(*gk_savepoint(c, c->r[3])) == 0) f(c); the context may be
+         * resumed later through longjmp, with everything reloaded from the struct */
+        ldr_c(t, R1, OFF_R(3));
+        call_abs(t, t->x->env->helper[XH_savepoint]);
+        call_abs(t, t->x->env->helper[XH_setjmp]);
+        emit(t, a32_dp_i(C_AL, DP_CMP, 1, 0, R0, 0));
+        size_t skip = t->x->n; emit(t, 0);
+        emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
+        emit_call(t, target, host ? XR_ABS : XR_DEFER, host);
+        t->x->code[skip] = a32_b(C_NE, (int32_t)(t->x->n - skip - 2));
+    } else emit_call(t, target, kind, host);
     reload_all(t);
 }
 /* transfer to guest function `target` for good (generated C: f(c); return;) */
 static void jump_guest(T *t, uint32_t target) {
-    uint32_t host = t->x->resolve ? t->x->resolve(t->x->user, target) : 0;
-    if (host == 1) { refuse(t, "jump to a savepoint", target); return; }
+    int kind;
+    uint32_t host = resolve(t, target, &kind);
+    if (kind == XR_SAVEPOINT) { refuse(t, "jump to a savepoint", target); return; }
     spill_all(t);
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
-    if (host) mov32(t, R12, host);
+    if (kind == XR_DEFER) {
+        emit(t, a32_pop(0x4FF8));                 /* tail call: the callee returns to our caller */
+        add_reloc(t, target);
+        emit(t, a32_b(C_AL, 0));
+        return;
+    }
+    if (kind == XR_ABS) mov32(t, R12, host);
     else { mov32(t, R1, target); mov32(t, R12, t->x->env->fn_jump); }
-    emit(t, a32_pop(0x4FF8));                     /* tail call: the callee returns to our caller */
+    emit(t, a32_pop(0x4FF8));
     emit(t, a32_bx(C_AL, R12));
 }
 /* gk_call(c, reg) with the target in a host register (r0-r3 are free here) */
@@ -637,11 +690,13 @@ static void insn(T *t, int k) {
         break;
     }
     case OP_lmw: case OP_stmw: {
-        /* ea recomputed per word: (rA|0) + d + 4k (rA inside the range is an invalid form) */
-        if (op == OP_lmw && i->a >= i->d && i->a != 0) { refuse(t, "lmw over its base register", i->addr); return; }
+        /* ea computed once (the base may be among the registers loaded), kept
+         * in the scratch slot: a checked access's slow path clobbers r0-r3 */
+        ea_d(t, i);
+        save_ea(t);
         for (int r = i->d; r < 32; r++) {
-            ppc_insn w = *i; w.imm = i->imm + 4 * (r - i->d);
-            ea_d(t, &w);
+            load_ea(t, R0);
+            if (r != i->d) dp_imm(t, DP_ADD, 0, R0, R0, (uint32_t)(4 * (r - i->d)));
             if (op == OP_lmw) { load(t, 4, 0, unchk_d(t, i)); commit_g(t, r, R0); }
             else { to_r1(t, rd_g(t, r, R1)); store(t, 4, unchk_d(t, i)); }
         }
@@ -1253,10 +1308,20 @@ static int falls_through(const ppc_insn *i) {
     }
 }
 
+void xl_patch(xl_ctx *x, uint32_t *code, uint32_t base, uint32_t (*host_of)(void *user, uint32_t target), void *user) {
+    for (size_t k = 0; k < x->nrelocs; k++) {
+        uint32_t at = x->relocs[k].at, to = host_of(user, x->relocs[k].target);
+        uint32_t site = base + 4 * at;
+        int32_t off = (int32_t)(to - (site + 8)) >> 2;
+        code[at] = (code[at] & 0xFF000000u) | ((uint32_t)off & 0xFFFFFF);
+    }
+}
+
 long xl_translate(xl_ctx *x, const xl_func *f) {
     T t; memset(&t, 0, sizeof t);
     t.x = x; t.f = f;
-    t.n = (int)((f->end - f->start) >> 2);
+    size_t relocs0 = x->nrelocs;
+    t.n = f->addrs ? f->naddrs : (int)((f->end - f->start) >> 2);
     t.ins = calloc((size_t)t.n, sizeof *t.ins);
     t.label = malloc((size_t)t.n * sizeof *t.label);
     x->error = NULL;
@@ -1264,9 +1329,10 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
 
     int cnt[32] = {0};
     for (int k = 0; k < t.n; k++) {
-        const uint8_t *p = x->guest_ptr(f->start + 4u * (uint32_t)k);
+        uint32_t at = f->addrs ? f->addrs[k] : f->start + 4u * (uint32_t)k;
+        const uint8_t *p = x->guest_ptr(at);
         uint32_t w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-        ppc_decode(w, f->start + 4u * (uint32_t)k, &t.ins[k]);
+        ppc_decode(w, at, &t.ins[k]);
         uint32_t rd, wr;
         ins_regs(&t.ins[k], &rd, &wr);
         t.written |= wr;
@@ -1292,9 +1358,11 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
     for (int k = 0; k < t.n && !t.fail; k++) {
         t.label[k] = (long)x->n;
         insn(&t, k);
+        /* falling through to an address that is not the function's continues
+         * in the function there: f_next(c); return; (gk_jump if none) */
+        uint32_t nxt = t.ins[k].addr + 4;
+        if (!t.fail && falls_through(&t.ins[k]) && (k + 1 == t.n || t.ins[k + 1].addr != nxt)) jump_guest(&t, nxt);
     }
-    /* falling off the end continues in the next function: f_next(c); return; */
-    if (!t.fail && t.n && falls_through(&t.ins[t.n - 1])) jump_guest(&t, f->end);
     long epi = (long)x->n;
     for (int g = 0; g < 32; g++) if (t.host[g] >= 0 && (t.written >> g & 1)) str_c(&t, t.host[g], OFF_R(g));
     emit(&t, a32_pop(0x8FF8));
@@ -1307,6 +1375,6 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         }
     }
     free(t.ins); free(t.label); free(t.fx);
-    if (t.fail) { x->n = entry; return -1; }
+    if (t.fail) { x->n = entry; x->nrelocs = relocs0; return -1; }
     return (long)entry;
 }

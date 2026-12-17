@@ -306,6 +306,26 @@ void host_fclose(host_file *f) { sceIoClose(f->fd); free(f); }
 
 const char *host_save_dir(void) { return DATA_DIR; }
 
+/* Executable memory for the translator (R3V_XLATE): a VM block, written with
+ * the VM domain open and synced to the instruction cache afterwards (as JIT
+ * emulators do on the Vita; the app is built UNSAFE for it) */
+static SceUID s_exec_block = -1;
+static void *s_exec_base;
+static size_t s_exec_size;
+void *host_exec_alloc(size_t size) {
+    size = (size + 0xFFFFF) & ~(size_t)0xFFFFF;
+    s_exec_block = sceKernelAllocMemBlockForVM("r3v_code", (SceSize)size);
+    if (s_exec_block < 0) { host_log("sceKernelAllocMemBlockForVM(%u KB): %08x", (unsigned)(size >> 10), (unsigned)s_exec_block); return NULL; }
+    if (sceKernelGetMemBlockBase(s_exec_block, &s_exec_base) < 0) return NULL;
+    s_exec_size = size;
+    return s_exec_base;
+}
+void host_exec_write_begin(void) { sceKernelOpenVMDomain(); }
+void host_exec_write_end(void *addr, size_t size) {
+    sceKernelCloseVMDomain();
+    sceKernelSyncVMDomain(s_exec_block, addr, (SceSize)size);
+}
+
 const char *host_disc_path(void) {
     /* app0:disc.iso exists only in the self-test demo VPK (no game data) */
     static const char *names[] = { DATA_DIR "/disc.iso", DATA_DIR "/disc.gcm", DATA_DIR "/GRHP41.iso", DATA_DIR "/GRHE41.iso", "app0:disc.iso" };

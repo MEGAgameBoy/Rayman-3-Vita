@@ -14,6 +14,10 @@
 funcs_per_file = 300
 # sha1 = "..."        # optional: refuse any other main.dol
 
+[xlate]
+# the self-translating build (cmake -DR3V_XLATE=ON) runs only this main.dol
+dol_sha1 = "b9d58c24b5f17d0d96e56dc278cca6b6057397b1"
+
 [functions]
 # Functions reached only through computed pointers the analyser cannot see.
 # The runtime names the address when it hits one ("unresolved call to ...").

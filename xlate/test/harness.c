@@ -11,6 +11,8 @@
  * both versions stop at the same point with every register in the struct. */
 #include "gekko.h"
 #include "xlate.h"
+#include "analyze.h"
+#include "rel.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -101,6 +103,8 @@ void gk_stswi(CPU *restrict c, int rs, uint32_t ea, uint32_t nb) {
         MW8(ea + k, (uint8_t)(c->r[r] >> (24 - 8 * (int)(k % 4))));
     }
 }
+static jmp_buf s_save_jb;
+void *gk_savepoint(CPU *restrict c, uint32_t ctx) { wl(0x105, ctx, c->r[1]); return &s_save_jb; }
 static uint32_t xh_cr_pack(CPU *c) { return gk_cr_pack(c); }
 static void xh_cr_unpack(CPU *c, uint32_t v, uint32_t crm) { gk_cr_unpack(c, v, crm); }
 static uint32_t xh_xer_pack(CPU *c) { return gk_xer_pack(c); }
@@ -123,24 +127,25 @@ typedef struct { uint32_t addr; void (*fn)(CPU *); } stub_ent;
 extern const stub_ent xt_stubs[];
 extern const int xt_nstubs;
 extern const uint32_t xt_savepoints[];
-typedef struct { uint32_t bctr, n, first; } jt_ent;
-extern const jt_ent xt_jts[];
-extern const uint32_t xt_jt_targets[];
+static xa_result s_ana;
 static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     (void)user;
-    for (int k = 0; xt_jts[k].bctr; k++)
-        if (xt_jts[k].bctr == bctr) { *targets = &xt_jt_targets[xt_jts[k].first]; return (int)xt_jts[k].n; }
-    return 0;
+    const xa_jt *j = xa_jumptable(&s_ana, bctr);
+    if (!j) return 0;
+    *targets = j->targets;
+    return j->n;
 }
-static uint32_t resolve(void *user, uint32_t addr) {
+static uint32_t resolve(void *user, uint32_t addr, int *kind) {
     (void)user;
-    for (int k = 0; xt_savepoints[k]; k++) if (xt_savepoints[k] == addr) return 1;
+    *kind = XR_ABS;
+    for (int k = 0; xt_savepoints[k]; k++) if (xt_savepoints[k] == addr) *kind = XR_SAVEPOINT;
     int lo = 0, hi = xt_nstubs - 1;
     while (lo <= hi) {
         int m = (lo + hi) / 2;
         if (xt_stubs[m].addr == addr) return (uint32_t)xt_stubs[m].fn;
         if (xt_stubs[m].addr < addr) lo = m + 1; else hi = m - 1;
     }
+    *kind = XR_UNKNOWN;
     return 0;
 }
 
@@ -169,18 +174,41 @@ static uint8_t *s_img;          /* pristine image: the translator reads code fro
 static const uint8_t *guest_ptr(uint32_t a) { return s_img + (a & 0x01FFFFFFu); }
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-static int load_dol(const char *path, uint8_t *mem) {
+static uint8_t *slurp(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *d = malloc((size_t)n);
-    if (fread(d, 1, (size_t)n, f) != (size_t)n) { fclose(f); return -1; }
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc(*n);
+    if (fread(d, 1, *n, f) != *n) { fclose(f); free(d); return NULL; }
     fclose(f);
-    for (int s = 0; s < 18; s++) {
-        uint32_t off = be32(d + 4 * s), addr = be32(d + 0x48 + 4 * s), size = be32(d + 0x90 + 4 * s);
-        if (size) memcpy(mem + (addr & 0x01FFFFFFu), d + off, size);
+    return d;
+}
+/* main.dol and the REL modules (XT_REL="path,base,bss;...") into memory, then
+ * the C function discovery over them, as the Vita does it */
+static int load_and_analyze(const char *dol_path, uint8_t *mem) {
+    static xa_input in;
+    static uint32_t funcs[16];
+    size_t n;
+    uint8_t *dol = slurp(dol_path, &n);
+    if (!dol || xl_dol_sections(dol, n, &in, NULL, NULL)) return -1;
+    const char *rels = getenv("XT_REL");
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", rels ? rels : "");
+    for (char *tok = strtok(buf, ";"); tok; tok = strtok(NULL, ";")) {
+        char path[512]; unsigned base, bss;
+        if (sscanf(tok, "%511[^,],%x,%x", path, &base, &bss) != 3) continue;
+        size_t rn; uint8_t *raw = slurp(path, &rn);
+        static xl_rel r[4]; static int nr;
+        if (!raw || nr >= 4 || xl_link_rel(raw, rn, base, bss, &r[nr])) { fprintf(stderr, "REL %s: %s\n", path, raw ? r[nr].error : "unreadable"); return -1; }
+        for (int k = 0; k < r[nr].nsec; k++) in.sec[in.nsec++] = r[nr].sec[k];
+        for (int e = 0; e < 3; e++) if (r[nr].entries[e]) funcs[in.nfunctions++] = r[nr].entries[e];
+        nr++;
     }
-    free(d);
+    in.functions = funcs;
+    for (int k = 0; k < in.nsec; k++)
+        if (in.sec[k].data) memcpy(mem + (in.sec[k].addr & 0x01FFFFFFu), in.sec[k].data, in.sec[k].size);
+    xa_run(&in, &s_ana);
+    printf("analysis: %d functions, %d jump tables\n", s_ana.nfuncs, s_ana.njts);
     return 0;
 }
 
@@ -302,24 +330,14 @@ int main(int argc, char **argv) {
     int verbose = argc > 4;
     s_img = calloc(1, MEMSZ);
     uint8_t *ma = calloc(1, MEMSZ), *mb = calloc(1, MEMSZ);
-    if (load_dol(argv[1], s_img)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
-    /* XT_EXTRA: a file of "ADDR:path" lines, raw blobs to place in memory (linked REL sections) */
-    const char *extra = getenv("XT_EXTRA");
-    FILE *ef = extra ? fopen(extra, "r") : NULL;
-    char line[512];
-    while (ef && fgets(line, sizeof line, ef)) {
-        char *colon = strchr(line, ':');
-        if (!colon) continue;
-        *colon = 0;
-        colon[1 + strcspn(colon + 1, "\r\n")] = 0;
-        uint32_t addr = (uint32_t)strtoul(line, NULL, 16);
-        FILE *bf = fopen(colon + 1, "rb");
-        if (!bf) continue;
-        size_t got = fread(s_img + (addr & 0x01FFFFFFu), 1, MEMSZ - (addr & 0x01FFFFFFu), bf);
-        fclose(bf);
-        printf("loaded %zu bytes at %08X\n", got, addr);
-    }
-    if (ef) fclose(ef);
+    /* XT_SNAP=1: keep each state's starting memory to save failing cases;
+     * XT_REPLAY=file: run one saved case (with only-addr) */
+    int snap = getenv("XT_SNAP") != NULL;
+    const char *replay = getenv("XT_REPLAY");
+    uint8_t *mc = snap ? calloc(1, MEMSZ) : NULL;
+    CPU snap_c;
+    memset(&snap_c, 0, sizeof snap_c);
+    if (load_and_analyze(argv[1], s_img)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
     memcpy(ma, s_img, MEMSZ); memcpy(mb, s_img, MEMSZ);
 
     xl_env env = {
@@ -339,6 +357,7 @@ int main(int argc, char **argv) {
             [XH_psq_l] = (uint32_t)xh_psq_l, [XH_psq_st] = (uint32_t)xh_psq_st,
             [XH_lswi] = (uint32_t)gk_lswi, [XH_stswi] = (uint32_t)gk_stswi,
             [XH_read64] = (uint32_t)gk_mmio_read64, [XH_write64] = (uint32_t)gk_mmio_write64,
+            [XH_savepoint] = (uint32_t)gk_savepoint, [XH_setjmp] = (uint32_t)setjmp,
         },
         .fn_idiv = (uint32_t)xl_idiv, .fn_udiv = (uint32_t)xl_udiv,
         .fn_slow_r8 = (uint32_t)xl_slow_r8, .fn_slow_r16 = (uint32_t)xl_slow_r16, .fn_slow_r32 = (uint32_t)xl_slow_r32,
@@ -358,7 +377,9 @@ int main(int argc, char **argv) {
         const test_fn *tf = &xt_tests[ti];
         if (only && tf->start != only) continue;
         tried++;
-        xl_func f = { tf->start, tf->end, tf->unchecked };
+        const xa_func *af = xa_find(&s_ana, tf->start);
+        if (!af) { printf("%08X: not found by the analysis\n", tf->start); failed++; continue; }
+        xl_func f = { af->start, af->end, tf->unchecked, af->addrs, af->naddrs };
         x.n = 0;
         long e = xl_translate(&x, &f);
         if (e < 0) {
@@ -370,7 +391,7 @@ int main(int argc, char **argv) {
             continue;
         }
         accepted++;
-        words += (long)x.n; gwords += (long)((tf->end - tf->start) / 4);
+        words += (long)x.n; gwords += af->naddrs;
         memcpy(exec + exec_n, x.code, x.n * 4);
         void (*xf)(CPU *) = (void (*)(CPU *))(exec + exec_n);
         __builtin___clear_cache((char *)(exec + exec_n), (char *)(exec + exec_n + x.n));
@@ -384,6 +405,16 @@ int main(int argc, char **argv) {
             CPU ca, cb;
             rnd_state(&ca); cb = ca;
             s_irq_limit = 1 + (int)(rnd() % 64);
+            if (replay) {                                   /* XT_REPLAY: the saved state and memory */
+                FILE *rf = fopen(replay, "rb");
+                if (!rf || fread(&ca, sizeof ca, 1, rf) != 1 || fread(&s_irq_limit, 4, 1, rf) != 1 || fread(ma, 1, MEMSZ, rf) != MEMSZ) {
+                    fprintf(stderr, "cannot read %s\n", replay); return 2;
+                }
+                fclose(rf);
+                cb = ca; memcpy(mb, ma, MEMSZ);
+                states = 1;
+            }
+            if (snap) { memcpy(mc, ma, MEMSZ); snap_c = ca; }
             int ra = run(tf->ref, &ca, ma, 0);
             int irq_a = s_irqs;
             if (ra == 2) { printf("%08X: reference crashed (signal %d), skipped\n", tf->start, s_crashed); memcpy(ma, mb, MEMSZ); break; }
@@ -428,6 +459,12 @@ int main(int argc, char **argv) {
                                s_io[1].w[k].size, s_io[1].w[k].ea, s_io[1].w[k].v);
                         break;
                     }
+                }
+                if (snap) {                                  /* save the case for XT_REPLAY */
+                    char path[128];
+                    snprintf(path, sizeof path, "/tmp/xt/fail_%08X.bin", tf->start);
+                    FILE *wf = fopen(path, "wb");
+                    if (wf) { fwrite(&snap_c, sizeof snap_c, 1, wf); fwrite(&s_irq_limit, 4, 1, wf); fwrite(mc, 1, MEMSZ, wf); fclose(wf); printf("    saved %s\n", path); }
                 }
                 memcpy(mb, ma, MEMSZ);
             }

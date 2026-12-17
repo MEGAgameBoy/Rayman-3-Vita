@@ -31,10 +31,6 @@ ls "$GEN"/recomp_[0-9]*.c | while read -r src; do
     [ -f "$o" ] || echo "$src"
 done | xargs -r -P "$(nproc)" -I{} sh -c 'echo "compiling $(basename {})"; '"$CC"' -O2 -w -fno-strict-aliasing -ffunction-sections -DGK_FAST_FP -DGK_NO_FUSED_FMA -I"'"$ROOT"'/runtime/include" -I"'"$GEN"'" -c {} -o "'"$WORK"'/refobj/$(basename {} .c).o"'
 
-# REL modules linked at their fixed bases, as the recompiler links them: raw
-# sections for the harness to load next to main.dol
-(cd "$ROOT" && python3 tools/gekkorecomp/dump_rels.py "$DOL" "$TOML" "$WORK")
-
 python3 - "$GEN/functions.txt" "$TOML" "$GEN/jumptables.txt" > "$WORK/tests.c" <<'EOF'
 import re, sys
 rows, allf = [], []
@@ -42,7 +38,7 @@ for line in open(sys.argv[1]):
     s, e, n, ch, unc, hook = line.split()
     s, e, n = int(s, 16), int(e, 16), int(n)
     allf.append(s)
-    if int(hook) or int(ch) or n != (e - s) // 4:
+    if int(hook):
         continue
     rows.append((s, e, int(unc)))
 sp = []
@@ -84,7 +80,21 @@ print('    {0, 0, 0}};')
 EOF
 
 $CC -O2 -Wall -I"$ROOT/runtime/include" -I"$ROOT/xlate" \
-    "$HERE/harness.c" "$ROOT/xlate/xlate.c" "$ROOT/xlate/ppc.c" "$WORK/tests.c" "$WORK"/refobj/*.o \
+    "$HERE/harness.c" "$ROOT/xlate/xlate.c" "$ROOT/xlate/ppc.c" "$ROOT/xlate/analyze.c" "$ROOT/xlate/rel.c" "$WORK/tests.c" "$WORK"/refobj/*.o \
     -static -Wl,--unresolved-symbols=ignore-all -lm -o "$WORK/harness"
-[ -n "$NORUN" ] && exit 0
-XT_EXTRA="$WORK/extra.txt" exec qemu-arm "$WORK/harness" "$DOL" "$STATES" "$@"
+# REL modules the config lists (linked by the harness at their bases)
+XT_REL=$(python3 - "$DOL" "$TOML" <<'EOF'
+import os, re, sys
+dol, toml = sys.argv[1:3]
+txt = open(toml).read()
+out = []
+for m in re.finditer(r'\[\[rel\]\]\s*file\s*=\s*"([^"]+)"\s*base\s*=\s*(\w+)\s*bss\s*=\s*(\w+)', txt):
+    path = os.path.join(os.path.dirname(os.path.abspath(dol)), os.path.basename(m.group(1)))
+    if os.path.exists(path):
+        out.append(f'{path},{int(m.group(2), 0):X},{int(m.group(3), 0):X}')
+print(';'.join(out))
+EOF
+)
+export XT_REL
+[ -n "$NORUN" ] && { echo "XT_REL=$XT_REL"; exit 0; }
+exec qemu-arm "$WORK/harness" "$DOL" "$STATES" "$@"

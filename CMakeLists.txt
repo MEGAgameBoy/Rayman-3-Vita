@@ -5,6 +5,11 @@
 #
 # R3V_GEN is the directory written by tools/gekkorecomp from YOUR main.dol.
 # The generated code is derived from the game and must not be distributed.
+#
+# Self-translating build (no generated code, distributable): -DR3V_XLATE=ON
+# instead of R3V_GEN. The program translates main.dol from the player's disc
+# to ARM code when it starts (xlate/), so it holds nothing from the game.
+# 32-bit ARM only (the PS Vita, or an ARM Linux build for tests).
 cmake_minimum_required(VERSION 3.16)
 
 if(DEFINED ENV{VITASDK} AND NOT CMAKE_TOOLCHAIN_FILE AND R3V_VITA)
@@ -18,8 +23,11 @@ set(R3V_TITLE "Rayman 3 Vita" CACHE STRING "LiveArea title")
 set(R3V_LIVEAREA_DIR "" CACHE PATH "Folder with your own icon0.png (128x128), bg.png (840x500), startup.png (280x158) and optionally pic0.png (960x544), 8-bit indexed PNGs; empty: the project's own pictures")
 set(R3V_TITLEID "RAYM30001" CACHE STRING "Vita title ID")
 set(R3V_BUNDLE_DISC "" CACHE FILEPATH "Self-test only: disc image to embed as app0:disc.iso (never game data)")
-if(NOT R3V_GEN)
-  message(FATAL_ERROR "Set -DR3V_GEN=<dir> to the output of: python3 -m gekkorecomp.recomp main.dol <dir> --config config/GRHP41.toml")
+option(R3V_XLATE "Self-translating build: no generated code, the game's code is translated from the disc at boot" OFF)
+set(R3V_GAME "GRHP41" CACHE STRING "Game config (config/<id>.toml) for the self-translating build")
+if(NOT R3V_GEN AND NOT R3V_XLATE)
+  message(FATAL_ERROR "Set -DR3V_GEN=<dir> to the output of: python3 -m gekkorecomp.recomp main.dol <dir> --config config/GRHP41.toml\n"
+                      "or -DR3V_XLATE=ON for the self-translating build")
 endif()
 
 set(CMAKE_C_STANDARD 11)
@@ -28,7 +36,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-file(GLOB R3V_GEN_SOURCES "${R3V_GEN}/*.c")
+if(NOT R3V_XLATE)
+  file(GLOB R3V_GEN_SOURCES "${R3V_GEN}/*.c")
+endif()
 set(R3V_RUNTIME
   runtime/src/cpu.c
   runtime/src/gc/hw.c
@@ -40,15 +50,32 @@ set(R3V_RUNTIME
   runtime/src/gc/threads.c
   runtime/src/gc/rel.c)
 
-# generated code is large: build it with lighter optimisation and no warnings
-add_library(r3v_gen STATIC ${R3V_GEN_SOURCES})
-target_include_directories(r3v_gen PUBLIC runtime/include ${R3V_GEN})
-set(R3V_GEN_OPT "-O2" CACHE STRING "optimisation level for the generated code")
-target_compile_options(r3v_gen PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing)
+if(R3V_XLATE)
+  # the translator and its boot code; the game's config as C (addresses only)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(R3V_GAMECFG ${CMAKE_BINARY_DIR}/xl_gamecfg.c)
+  add_custom_command(OUTPUT ${R3V_GAMECFG}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml ${R3V_GAMECFG}
+    DEPENDS ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml
+    COMMENT "Translator config for ${R3V_GAME}")
+  list(APPEND R3V_RUNTIME xlate/xlate.c xlate/ppc.c xlate/analyze.c xlate/rel.c runtime/src/gc/xl_boot.c ${R3V_GAMECFG})
+  set(R3V_GEN_LIB "")
+else()
+  # generated code is large: build it with lighter optimisation and no warnings
+  add_library(r3v_gen STATIC ${R3V_GEN_SOURCES})
+  target_include_directories(r3v_gen PUBLIC runtime/include ${R3V_GEN})
+  set(R3V_GEN_OPT "-O2" CACHE STRING "optimisation level for the generated code")
+  target_compile_options(r3v_gen PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing)
+  set(R3V_GEN_LIB r3v_gen)
+endif()
 
 add_library(r3v_runtime STATIC ${R3V_RUNTIME})
 target_include_directories(r3v_runtime PUBLIC runtime/include)
 target_compile_options(r3v_runtime PRIVATE -O2 -Wall -Wno-unused-label -Wno-unused-function)
+if(R3V_XLATE)
+  target_compile_definitions(r3v_runtime PUBLIC R3V_XLATE)
+  target_include_directories(r3v_runtime PRIVATE runtime/src/gc xlate)
+endif()
 
 # Plain float conversions instead of bit-exact PowerPC ones (gekko.h): on by
 # default on the Vita, where the exact forms cost a VFP<->integer round trip each
@@ -59,7 +86,9 @@ else()
 endif()
 option(R3V_FAST_FP "Fast (not bit-exact) floating-point conversions" ${R3V_FAST_FP_DEFAULT})
 if(R3V_FAST_FP)
-  target_compile_definitions(r3v_gen PRIVATE GK_FAST_FP)
+  if(NOT R3V_XLATE)
+    target_compile_definitions(r3v_gen PRIVATE GK_FAST_FP)
+  endif()
   target_compile_definitions(r3v_runtime PRIVATE GK_FAST_FP)
 endif()
 
@@ -100,7 +129,7 @@ if(VITA)
       target_compile_definitions(r3vita PRIVATE R3V_VERSION="${R3V_GIT_HASH}")
     endif()
   endif()
-  target_link_libraries(r3vita r3v_runtime r3v_gen r3v_runtime ${R3V_GL_LIBS} m
+  target_link_libraries(r3vita r3v_runtime ${R3V_GEN_LIB} r3v_runtime ${R3V_GL_LIBS} m
     SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub ScePower_stub SceSysmodule_stub SceShellSvc_stub)
   target_compile_options(r3vita PRIVATE -O2 -Wall)
   # The code is far bigger than a Thumb branch reaches (16 MB), so ld adds long-branch
@@ -149,7 +178,7 @@ if(VITA)
 else()
   find_package(Threads REQUIRED)
   add_executable(r3vita_headless platform/headless/host_headless.c platform/posix_common.c)
-  target_link_libraries(r3vita_headless r3v_runtime r3v_gen r3v_runtime m Threads::Threads)
+  target_link_libraries(r3vita_headless r3v_runtime ${R3V_GEN_LIB} r3v_runtime m Threads::Threads)
   if(R3V_GL_LIBS)
     target_compile_definitions(r3vita_headless PRIVATE R3V_HAVE_EGL)
     target_link_libraries(r3vita_headless ${R3V_GL_LIBS} ${R3V_EGL_LIB})
@@ -158,6 +187,6 @@ else()
   if(SDL2_FOUND)
     add_executable(r3vita platform/sdl/host_sdl.c platform/posix_common.c)
     target_include_directories(r3vita PRIVATE ${SDL2_INCLUDE_DIRS})
-    target_link_libraries(r3vita r3v_runtime r3v_gen r3v_runtime m Threads::Threads ${SDL2_LIBRARIES} ${R3V_GL_LIBS})
+    target_link_libraries(r3vita r3v_runtime ${R3V_GEN_LIB} r3v_runtime m Threads::Threads ${SDL2_LIBRARIES} ${R3V_GL_LIBS})
   endif()
 endif()
