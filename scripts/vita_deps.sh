@@ -7,6 +7,7 @@
 set -e
 export VITASDK=${VITASDK:-$HOME/vitasdk}
 export PATH="$VITASDK/bin:$PATH"
+export VDPM_NONINTERACTIVE=1          # no "Proceed with installation?" (CI has no terminal)
 VDPM="$HOME/.r3vita-vdpm"
 if [ ! -x "$VITASDK/bin/arm-vita-eabi-gcc" ]; then
   echo "== installing VitaSDK into $VITASDK (once)"
