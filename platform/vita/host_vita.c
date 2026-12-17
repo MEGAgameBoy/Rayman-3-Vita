@@ -308,17 +308,34 @@ const char *host_save_dir(void) { return DATA_DIR; }
 
 /* Executable memory for the translator (R3V_XLATE): a VM block, written with
  * the VM domain open and synced to the instruction cache afterwards (as JIT
- * emulators do on the Vita; the app is built UNSAFE for it) */
+ * emulators do on the Vita; the app is built UNSAFE for it). It is reserved
+ * at start-up, before vitaGL takes its share of the memory: at boot time the
+ * request failed (0x80024302, no free physical pages). */
 static SceUID s_exec_block = -1;
 static void *s_exec_base;
 static size_t s_exec_size;
+#ifdef R3V_XLATE
+static void exec_reserve(void) {
+    static const unsigned mb[] = { 16, 14, 12, 10, 8, 6, 4 };
+    for (size_t k = 0; k < sizeof mb / sizeof mb[0]; k++) {
+        SceUID b = sceKernelAllocMemBlockForVM("r3v_code", (SceSize)mb[k] << 20);
+        if (b < 0) { host_log("executable memory: %u MB not available (%08x)", mb[k], (unsigned)b); continue; }
+        if (sceKernelGetMemBlockBase(b, &s_exec_base) < 0) { sceKernelFreeMemBlock(b); continue; }
+        s_exec_block = b;
+        s_exec_size = (size_t)mb[k] << 20;
+        host_log("executable memory: %u MB reserved for the translated code", mb[k]);
+        return;
+    }
+}
+#endif
 void *host_exec_alloc(size_t size) {
-    size = (size + 0xFFFFF) & ~(size_t)0xFFFFF;
-    s_exec_block = sceKernelAllocMemBlockForVM("r3v_code", (SceSize)size);
-    if (s_exec_block < 0) { host_log("sceKernelAllocMemBlockForVM(%u KB): %08x", (unsigned)(size >> 10), (unsigned)s_exec_block); return NULL; }
-    if (sceKernelGetMemBlockBase(s_exec_block, &s_exec_base) < 0) return NULL;
-    s_exec_size = size;
-    return s_exec_base;
+    if (s_exec_block >= 0 && size <= s_exec_size) return s_exec_base;
+    SceKernelFreeMemorySizeInfo mi;
+    mi.size = sizeof mi;
+    sceKernelGetFreeMemorySize(&mi);
+    host_log("executable memory: %u KB needed, %u KB reserved (free now: user %d MB)", (unsigned)(size >> 10),
+             (unsigned)(s_exec_block >= 0 ? s_exec_size >> 10 : 0), mi.size_user >> 20);
+    return NULL;
 }
 void host_exec_write_begin(void) { sceKernelOpenVMDomain(); }
 void host_exec_write_end(void *addr, size_t size) {
@@ -633,6 +650,9 @@ void host_init(int argc, char **argv) {
                  scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
     }
     load_config();
+#ifdef R3V_XLATE
+    exec_reserve();
+#endif
     fb_init();
     ao_init(48000);
     s_audio_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 256, 48000, SCE_AUDIO_OUT_MODE_STEREO);
