@@ -58,6 +58,10 @@ typedef struct {
     /* what a call or jump to guest address addr becomes (XR_*); for XR_ABS
      * the return value is the host address to call */
     uint32_t (*resolve)(void *user, uint32_t addr, int *kind);
+    /* the ABI-saved GPRs (r2, r13, r14-r31) a known function may leave changed
+     * (summary.h); NULL: all of them. After a call only the volatile cached
+     * registers and these are reloaded, as the generated C does. */
+    uint32_t (*clobbers)(void *user, uint32_t target);
     /* targets of the switch table at a bctr (sorted), or 0 if none is known */
     int (*jumptable)(void *user, uint32_t bctr, const uint32_t **targets);
     void *user;

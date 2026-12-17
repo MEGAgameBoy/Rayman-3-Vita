@@ -241,6 +241,14 @@ static int is_poll_loop(T *t, int k, int tk) {
 }
 static void spill_all(T *t) { for (int g = 0; g < 32; g++) if (t->host[g] >= 0 && (t->written >> g & 1)) str_c(t, t->host[g], OFF_R(g)); }
 static void reload_all(T *t) { for (int g = 0; g < 32; g++) if (t->host[g] >= 0) ldr_c(t, t->host[g], OFF_R(g)); }
+/* after a call to a known function: the volatile registers and the callee's clobbers */
+#define NONVOL_GPR (0xFFFFC000u | (1u << 2) | (1u << 13))
+static void reload_after(T *t, uint32_t target) {
+    uint32_t keep = NONVOL_GPR;
+    if (t->x->clobbers) keep &= ~t->x->clobbers(t->x->user, target);
+    else keep = 0;
+    for (int g = 0; g < 32; g++) if (t->host[g] >= 0 && !(keep >> g & 1)) ldr_c(t, t->host[g], OFF_R(g));
+}
 static void idle_call(T *t) {
     spill_all(t);
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
@@ -392,8 +400,12 @@ static void call_guest(T *t, uint32_t target) {
         emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
         emit_call(t, target, host ? XR_ABS : XR_DEFER, host);
         t->x->code[skip] = a32_b(C_NE, (int32_t)(t->x->n - skip - 2));
-    } else emit_call(t, target, kind, host);
-    reload_all(t);
+        reload_all(t);
+        return;
+    }
+    emit_call(t, target, kind, host);
+    if (kind == XR_UNKNOWN) reload_all(t);
+    else reload_after(t, target);
 }
 /* transfer to guest function `target` for good (generated C: f(c); return;) */
 static void jump_guest(T *t, uint32_t target) {

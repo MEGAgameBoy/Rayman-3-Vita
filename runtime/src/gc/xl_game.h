@@ -5,7 +5,7 @@
 
 #define XL_MAX_RELS 4
 
-typedef struct { uint32_t addr; const char *name; } xl_hook_cfg;
+typedef struct { uint32_t addr; const char *name; } xl_hook_cfg;   /* name[@abi|@orig] */
 
 typedef struct {
     const char *game_id, *dol_sha1;

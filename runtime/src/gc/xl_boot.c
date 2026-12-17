@@ -14,6 +14,7 @@
 #include "xl_game.h"
 #include "../../../xlate/analyze.h"
 #include "../../../xlate/rel.h"
+#include "../../../xlate/summary.h"
 #include "../../../xlate/xlate.h"
 #include <setjmp.h>
 #include <stdio.h>
@@ -155,7 +156,7 @@ static const struct { const char *name; void *fn; int orig; } k_hle[] = {
 
 /* ---- translation */
 
-typedef struct { uint32_t addr; void *fn; int orig; } hook;
+typedef struct { uint32_t addr; void *fn; int orig, abi; } hook;
 typedef struct {
     xa_input in;
     xa_result ana;
@@ -164,6 +165,7 @@ typedef struct {
     const uint32_t (*unchecked)[2];
     int nunchecked;
     uint32_t *host;               /* per function: word offset of its entry (translated or thunk) */
+    uint32_t *clob;               /* per function: saved GPRs it may change (summary.h) */
 } xl_state;
 static xl_state S;
 
@@ -194,6 +196,21 @@ static uint32_t resolve(void *user, uint32_t addr, int *kind) {
     *kind = func_index(addr) >= 0 ? XR_DEFER : XR_UNKNOWN;
     return 0;
 }
+static uint32_t clobbers(void *user, uint32_t target) {
+    (void)user;
+    int k = func_index(target);
+    return k >= 0 ? S.clob[k] : XS_NONVOL_GPR;
+}
+static int hooked_fn(void *user, uint32_t start) {
+    (void)user;
+    const hook *h = hook_at(start);
+    return h && !h->abi;
+}
+static int savepoint_fn(void *user, uint32_t addr) {
+    (void)user;
+    for (int k = 0; k < xl_cfg.nsavepoints; k++) if (xl_cfg.savepoints[k] == addr) return 1;
+    return 0;
+}
 static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     (void)user;
     const xa_jt *j = xa_jumptable(&S.ana, bctr);
@@ -213,10 +230,12 @@ static int is_unchecked(uint32_t a) {
 }
 static void add_hooks(const xl_hook_cfg *h, int n) {
     for (int k = 0; k < n && S.nhooks < 64; k++) {
+        const char *at = strchr(h[k].name, '@');
+        size_t len = at ? (size_t)(at - h[k].name) : strlen(h[k].name);
         size_t j = 0;
-        while (j < sizeof k_hle / sizeof k_hle[0] && strcmp(k_hle[j].name, h[k].name)) j++;
+        while (j < sizeof k_hle / sizeof k_hle[0] && (strlen(k_hle[j].name) != len || strncmp(k_hle[j].name, h[k].name, len))) j++;
         if (j == sizeof k_hle / sizeof k_hle[0]) { host_log("translator: no host function %s", h[k].name); continue; }
-        S.hooks[S.nhooks++] = (hook){ h[k].addr, k_hle[j].fn, k_hle[j].orig };
+        S.hooks[S.nhooks++] = (hook){ h[k].addr, k_hle[j].fn, k_hle[j].orig, at && !strcmp(at, "@abi") };
     }
 }
 static void emit_word(xl_ctx *x, uint32_t w) {
@@ -256,6 +275,9 @@ int xl_boot_translate(uint32_t dol_off) {
     }
 
     xa_run(&S.in, &S.ana);
+    S.clob = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+    xs_input xi = { &S.ana, guest_ptr, hooked_fn, savepoint_fn, NULL };
+    xs_clobbers(&xi, S.clob);
     uint64_t t1 = host_time_us();
     host_log("translator: %d functions, %d jump tables (%u ms)", S.ana.nfuncs, S.ana.njts, (unsigned)((t1 - t0) / 1000));
 
@@ -282,7 +304,7 @@ int xl_boot_translate(uint32_t dol_off) {
             [XH_savepoint] = (uint32_t)gk_savepoint, [XH_setjmp] = XL_SETJMP_FN,
         },
     };
-    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .jumptable = jumptable };
+    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .clobbers = clobbers, .jumptable = jumptable };
     S.host = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
     long *entry = (long *)calloc((size_t)S.ana.nfuncs + 1, sizeof *entry);
     int refused = 0;

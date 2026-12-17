@@ -128,6 +128,8 @@ extern const stub_ent xt_stubs[];
 extern const int xt_nstubs;
 extern const uint32_t xt_savepoints[];
 static xa_result s_ana;
+/* the stubs change only volatile registers: no callee clobbers a saved one */
+static uint32_t no_clobbers(void *user, uint32_t target) { (void)user; (void)target; return 0; }
 static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
     (void)user;
     const xa_jt *j = xa_jumptable(&s_ana, bctr);
@@ -363,7 +365,7 @@ int main(int argc, char **argv) {
         .fn_slow_r8 = (uint32_t)xl_slow_r8, .fn_slow_r16 = (uint32_t)xl_slow_r16, .fn_slow_r32 = (uint32_t)xl_slow_r32,
         .fn_slow_w8 = (uint32_t)xl_slow_w8, .fn_slow_w16 = (uint32_t)xl_slow_w16, .fn_slow_w32 = (uint32_t)xl_slow_w32,
     };
-    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .jumptable = jumptable };
+    xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .clobbers = no_clobbers, .jumptable = jumptable };
     uint32_t *exec = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     size_t exec_n = 0;
 

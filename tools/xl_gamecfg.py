@@ -26,7 +26,7 @@ def u32list(name, vals):
 def hooks(name, d):
     out = f'static const xl_hook_cfg {name}[] = {{\n'
     for k, v in sorted(d.items(), key=lambda kv: int(str(kv[0]), 0)):
-        out += f'    {{ 0x{int(str(k), 0):08X}u, {cstr(v.split("@")[0])} }},\n'
+        out += f'    {{ 0x{int(str(k), 0):08X}u, {cstr(v)} }},\n'
     if not d:
         out += '    { 0, "" },\n'
     return out + '};\n'

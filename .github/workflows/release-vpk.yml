@@ -48,5 +48,11 @@ jobs:
         run: |
           notes=docs/release_notes.md
           [ -f "$notes" ] || { echo "Rayman 3 Vita $GITHUB_REF_NAME" > /tmp/notes.md; notes=/tmp/notes.md; }
-          gh release create "$GITHUB_REF_NAME" build-release/Rayman3Vita.vpk build_vpk_windows.bat build_vpk_linux.sh \
-            --title "Rayman 3 Vita $GITHUB_REF_NAME" --notes-file "$notes"
+          files="build-release/Rayman3Vita.vpk build_vpk_windows.bat build_vpk_linux.sh"
+          # a release made on the website first (which makes the tag) gets the files added
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease";; esac
+            gh release create "$GITHUB_REF_NAME" $files $pre --title "Rayman 3 Vita $GITHUB_REF_NAME" --notes-file "$notes"
+          fi

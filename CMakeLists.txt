@@ -58,7 +58,7 @@ if(R3V_XLATE)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml ${R3V_GAMECFG}
     DEPENDS ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml
     COMMENT "Translator config for ${R3V_GAME}")
-  list(APPEND R3V_RUNTIME xlate/xlate.c xlate/ppc.c xlate/analyze.c xlate/rel.c runtime/src/gc/xl_boot.c ${R3V_GAMECFG})
+  list(APPEND R3V_RUNTIME xlate/xlate.c xlate/ppc.c xlate/analyze.c xlate/rel.c xlate/summary.c runtime/src/gc/xl_boot.c ${R3V_GAMECFG})
   set(R3V_GEN_LIB "")
 else()
   # generated code is large: build it with lighter optimisation and no warnings

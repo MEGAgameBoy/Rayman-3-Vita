@@ -1158,6 +1158,10 @@ machine code at boot.
     fused multiply-add).
 - Boot cost under qemu: analysis 0.8 s and translation 0.3 s, giving 12 MB of ARM code.
   No cache is needed.
+- Calls: `xlate/summary.c` ports the GPR part of codegen.py's clobber sets. On GRHP41 it
+  matches the Python dump on all 8396 functions (`xlate/test/clob_test.c`). After a call,
+  only the volatile cached registers and the callee's clobbers are reloaded, as the
+  generated C does. Frames 0-800 still match under qemu.
 - Not yet: speed. The translated code keeps FPRs in the struct, writes every compare
   result to its CR byte, and caches only six GPRs. GCC's -O2 build of the generated C
   is faster. Next: FPRs in VFP registers, compare-and-branch fusion, more GPRs.

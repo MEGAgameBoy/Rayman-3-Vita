@@ -80,7 +80,7 @@ print('    {0, 0, 0}};')
 EOF
 
 $CC -O2 -Wall -I"$ROOT/runtime/include" -I"$ROOT/xlate" \
-    "$HERE/harness.c" "$ROOT/xlate/xlate.c" "$ROOT/xlate/ppc.c" "$ROOT/xlate/analyze.c" "$ROOT/xlate/rel.c" "$WORK/tests.c" "$WORK"/refobj/*.o \
+    "$HERE/harness.c" "$ROOT/xlate/xlate.c" "$ROOT/xlate/ppc.c" "$ROOT/xlate/analyze.c" "$ROOT/xlate/rel.c" "$ROOT/xlate/summary.c" "$WORK/tests.c" "$WORK"/refobj/*.o \
     -static -Wl,--unresolved-symbols=ignore-all -lm -o "$WORK/harness"
 # REL modules the config lists (linked by the harness at their bases)
 XT_REL=$(python3 - "$DOL" "$TOML" <<'EOF'
