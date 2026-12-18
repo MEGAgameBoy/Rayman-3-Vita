@@ -1201,3 +1201,30 @@ compared), and frames 0-1200 under qemu identical to the GCC-compiled generated 
 
 Also: the GPU rings fall back to 16 + 4 or 8 + 2 MB when 32 + 8 do not fit next to the
 translated code, and the loop sampler names guest functions (`fXXXXXXXX`) in the log.
+
+## Round seventeen: the level crash (device log cc521c98, core dump)
+
+The crash was a data abort in translated code. To find the spot, `xlate/test/xl_locate.c`
+lays the code out as the device does, and the dump's saved code page matched it at one
+offset: guest 800496D0 in 80049664, a byte-clearing loop. A compare's result was tested
+through the ARM flags after a `divwu`, which calls a C helper. `clobbers_flags()` read
+`blx` / `bx` as plain data-processing instructions without the S bit, so it kept the
+flags as valid across the call. The branch then went the wrong way, and the loop ran
+with a garbage count past the end of guest RAM. The harness had flagged 80049664 and
+8006AB38 as failing, and I wrongly took them for state-dependent noise. Both pass now.
+
+More speed (qemu level-1 profile, 4.34 -> 4.24 ARM instructions per guest instruction):
+- `mr` loads straight into the destination; multiply-adds write the destination.
+- An access with no displacement uses the cached base register directly.
+- The prologue loads only the cached registers whose entry value can be read
+  (`entry_liveness`: reads, the callees' UC, and anything that stores every register).
+
+Boot time had gone from 4.8 to 8.9 s on the device. Faster again:
+- The decoder's opcode tables use direct maps.
+- The analysis sorts with a radix sort instead of `qsort`.
+- The lane masks convert with bit tricks.
+- The register counts loop over set bits only.
+
+On x86 the boot work went from 3.4 to 2.5 billion instructions.
+Checks: summaries and analysis still match Python, the harness passes everything but
+two NaN-payload cases, and frames 0-1200 match the GCC build.

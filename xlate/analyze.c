@@ -15,9 +15,28 @@ static void vpush(vec *a, uint32_t x) {
     a->v[a->n++] = x;
 }
 static int cmp_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+/* ascending: insertion sort for short arrays, else a byte-wise radix sort
+ * (qsort's comparator calls were most of the analysis time) */
+static void sort_u32(uint32_t *v, int n) {
+    if (n < 48) {
+        for (int i = 1; i < n; i++) { uint32_t x = v[i]; int j = i; while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; } v[j] = x; }
+        return;
+    }
+    uint32_t *tmp = malloc((size_t)n * 4), *src = v, *dst = tmp;
+    for (int shift = 0; shift < 32; shift += 8) {
+        int cnt[257] = { 0 };
+        for (int i = 0; i < n; i++) cnt[((src[i] >> shift) & 0xFF) + 1]++;
+        if (cnt[((src[0] >> shift) & 0xFF) + 1] == n) continue;   /* all the same byte */
+        for (int b = 0; b < 256; b++) cnt[b + 1] += cnt[b];
+        for (int i = 0; i < n; i++) dst[cnt[(src[i] >> shift) & 0xFF]++] = src[i];
+        uint32_t *t = src; src = dst; dst = t;
+    }
+    if (src != v) memcpy(v, src, (size_t)n * 4);
+    free(tmp);
+}
 static void vsort_unique(vec *a) {
     if (a->n < 2) return;
-    qsort(a->v, (size_t)a->n, 4, cmp_u32);
+    sort_u32(a->v, a->n);
     int k = 1;
     for (int i = 1; i < a->n; i++) if (a->v[i] != a->v[k - 1]) a->v[k++] = a->v[i];
     a->n = k;
@@ -58,9 +77,14 @@ static uint32_t section_end(const A *a, uint32_t addr) {
 /* word index of a code address, or -1 (Python: a in self.insns) */
 static long widx(const A *a, uint32_t addr) {
     if (addr & 3) return -1;
+    static int last;                                /* the section of the previous lookup first */
+    if (last < a->ncsec) {
+        const xa_section *s = &a->in->sec[a->csec[last]];
+        if (addr >= s->addr && addr - s->addr < (s->size & ~3u)) return (long)(a->cbase[last] + ((addr - s->addr) >> 2));
+    }
     for (int k = 0; k < a->ncsec; k++) {
         const xa_section *s = &a->in->sec[a->csec[k]];
-        if (addr >= s->addr && addr - s->addr < (s->size & ~3u)) return (long)(a->cbase[k] + ((addr - s->addr) >> 2));
+        if (addr >= s->addr && addr - s->addr < (s->size & ~3u)) { last = k; return (long)(a->cbase[k] + ((addr - s->addr) >> 2)); }
     }
     return -1;
 }

@@ -73,6 +73,7 @@ typedef struct {
      * the flags of the compare at k - 1); NULL: every CR write is stored */
     uint8_t *crout, *fuse;
     int cur;                        /* index of the instruction being translated */
+    int ea;                         /* register holding the next access's ea (R0, or a cached base) */
     /* out-of-line code (slow paths), placed after the epilogue */
     struct cold_stub { size_t br, back; int cond; size_t off, len; int inl; } *cs;
     int ncs, capcs;
@@ -84,10 +85,11 @@ typedef struct {
 /* does this A32 instruction change the APSR flags (conservatively)? */
 static int clobbers_flags(uint32_t w) {
     if (w >> 28 == 0xF) return 1;
+    if ((w & 0x0FFFFFD0u) == 0x012FFF10u) return 1;           /* blx / bx reg: host code runs (before the
+                                                                 S-bit test below, which reads them as 0) */
     uint32_t op1 = (w >> 25) & 7;
     if (op1 <= 1) return (w >> 20) & 1;                       /* S bit (or a halfword load: kept conservative) */
     if (op1 == 5) return (w >> 24) & 1;                       /* bl */
-    if ((w & 0x0FFFFFF0u) == 0x012FFF30u) return 1;           /* blx reg */
     if ((w & 0x0FFFFFFFu) == 0x0EF1FA10u) return 1;           /* vmrs APSR_nzcv, fpscr */
     return 0;
 }
@@ -224,6 +226,12 @@ static void ea_d(T *t, const ppc_insn *i) {
     if (i->imm == 0) { if (ra != R0) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, ra, SH_LSL, 0)); return; }
     dp_imm(t, i->imm >= 0 ? DP_ADD : DP_SUB, 0, R0, ra, (uint32_t)(i->imm >= 0 ? i->imm : -i->imm));
 }
+/* ea of a D-form access without update: the cached rA itself when d is 0
+ * (for load_to / store_v), else R0 */
+static void ea_d_nu(T *t, const ppc_insn *i) {
+    if (i->a != 0 && i->imm == 0 && t->host[i->a] >= 0 && !t->x->no_direct) { t->ea = t->host[i->a]; return; }
+    ea_d(t, i);
+}
 /* ea = (rA|0) + rB into R0 */
 static void ea_x(T *t, const ppc_insn *i) {
     int rb = rd_g(t, i->b, R1);
@@ -235,7 +243,7 @@ static void ea_x(T *t, const ppc_insn *i) {
 /* GK_FAST test: ((ea & 0x3FFFFFFF) < 0x01800000), flags CC when fast.
  * Leaves the offset GK_HOSTL uses (ea & 0x3FFFFFFF) in R2. */
 static void fast_test(T *t) {
-    emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, R0, a32_imm(0xC0000000u)));
+    emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, t->ea, a32_imm(0xC0000000u)));
     emit(t, a32_dp_i(C_AL, DP_CMP, 1, 0, R2, a32_imm(0x01800000u)));
 }
 /* load size bytes at the RAM offset in R2 into rd (zero- or sign-extended) */
@@ -248,14 +256,16 @@ static void ram_load(T *t, int size, int sign, int rd) {
 }
 /* load size bytes from ea (R0) into rd, zero- or sign-extended (GMR / SMR) */
 static void load_to(T *t, int size, int sign, int unchk, int rd) {
+    int ea = t->ea; t->ea = R0;
     if (unchk) {
-        emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, R0, a32_imm(0xFE000000u)));   /* GK_HOSTS: & 0x01FFFFFF */
+        emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, ea, a32_imm(0xFE000000u)));   /* GK_HOSTS: & 0x01FFFFFF */
         ram_load(t, size, sign, rd);
         return;
     }
     const xl_env *e = t->x->env;
-    fast_test(t);
+    t->ea = ea; fast_test(t); t->ea = R0;
     cold_mark m = cold_begin(t, C_CS);
+    if (ea != R0) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, ea, SH_LSL, 0));
     call_abs(t, size == 4 ? e->fn_slow_r32 : size == 2 ? e->fn_slow_r16 : e->fn_slow_r8);
     if (sign) emit(t, a32_sxth(C_AL, R0, R0));
     if (rd != R0) emit(t, a32_dp_r(C_AL, DP_MOV, 0, rd, 0, R0, SH_LSL, 0));
@@ -266,13 +276,14 @@ static void load_to(T *t, int size, int sign, int unchk, int rd) {
 static void load(T *t, int size, int sign, int unchk) { load_to(t, size, sign, unchk, R0); }
 /* store the low size bytes of register v (not r0, r2 or r3) to ea (R0) (GMW / SMW) */
 static void store_v(T *t, int size, int unchk, int v) {
-    int s = -1;
+    int s = -1, ea = t->ea; t->ea = R0;
     if (unchk) {
-        emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, R0, a32_imm(0xFE000000u)));
+        emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, ea, a32_imm(0xFE000000u)));
     } else {
         const xl_env *e = t->x->env;
-        fast_test(t);
+        t->ea = ea; fast_test(t); t->ea = R0;
         cold_mark m = cold_begin(t, C_CS);
+        if (ea != R0) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, ea, SH_LSL, 0));
         if (v != R1) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R1, 0, v, SH_LSL, 0));
         call_abs(t, size == 4 ? e->fn_slow_w32 : size == 2 ? e->fn_slow_w16 : e->fn_slow_w8);
         s = cold_end(t, m);
@@ -763,6 +774,14 @@ static void insn(T *t, int k) {
         break;
     }
     case OP_and: case OP_andc: case OP_or: case OP_orc: case OP_xor: case OP_nand: case OP_nor: case OP_eqv: {
+        if ((op == OP_or || op == OP_and) && i->d == i->b) {     /* mr: one load or move */
+            int d = dst_g(t, i->a, R2);
+            if (t->host[i->d] >= 0) { if (d != t->host[i->d]) emit(t, a32_dp_r(C_AL, DP_MOV, 0, d, 0, t->host[i->d], SH_LSL, 0)); }
+            else ldr_c(t, d, OFF_R(i->d));
+            commit_g(t, i->a, d);
+            if (i->rc) cr0_of(t, d);
+            break;
+        }
         int s = rd_g(t, i->d, R0), b = rd_g(t, i->b, R1), d = dst_g(t, i->a, R2);
         switch (op) {
         case OP_and: emit(t, a32_dp_r(C_AL, DP_AND, 0, d, s, b, SH_LSL, 0)); break;
@@ -880,7 +899,7 @@ static void insn(T *t, int k) {
                    (op == OP_lbz || op == OP_lbzu || op == OP_lbzx || op == OP_lbzux) ? 1 : 2;
         int sign = op == OP_lha || op == OP_lhau || op == OP_lhax || op == OP_lhaux;
         if (upd && (i->a == 0 || i->a == i->d)) { refuse(t, "invalid update form", i->addr); return; }
-        if (x) ea_x(t, i); else ea_d(t, i);
+        if (x) ea_x(t, i); else if (upd) ea_d(t, i); else ea_d_nu(t, i);
         if (upd) commit_g(t, i->a, R0);          /* rA = ea first: calls on the slow path keep nothing in r0-r3 */
         int rd = t->x->no_direct ? R0 : dst_g(t, i->d, R0);   /* straight into rD's cache register */
         load_to(t, size, sign, x ? t->f->unchecked : unchk_d(t, i), rd);
@@ -894,7 +913,7 @@ static void insn(T *t, int k) {
         int size = (op == OP_stw || op == OP_stwu || op == OP_stwx || op == OP_stwux) ? 4 :
                    (op == OP_stb || op == OP_stbu || op == OP_stbx || op == OP_stbux) ? 1 : 2;
         if (upd && i->a == 0) { refuse(t, "invalid update form", i->addr); return; }
-        if (x) ea_x(t, i); else ea_d(t, i);
+        if (x) ea_x(t, i); else if (upd) ea_d(t, i); else ea_d_nu(t, i);
         int v = rd_g(t, i->d, R1);
         if ((upd && i->d == i->a) || t->x->no_direct) { to_r1(t, v); v = R1; }   /* the old value (stwu r1,-n(r1) stores the old r1) */
         if (upd) commit_g(t, i->a, R0);
@@ -1149,11 +1168,15 @@ static void insn(T *t, int k) {
         int neg = op == OP_fnmadd || op == OP_fnmsub || op == OP_fnmadds || op == OP_fnmsubs;
         int a = fr(t, i->a, 0, 1), c = fr(t, i->c, 0, 2), b = fr(t, i->b, 0, 3);
         emit(t, a32_vmul(C_AL, 0, a, c));                       /* GK_FMA = a * c + b, two roundings */
-        emit(t, sub ? a32_vsub(C_AL, 0, 0, b) : a32_vadd(C_AL, 0, 0, b));
-        if (single) round_s(t, 0);
-        if (neg) neg_nonnan(t, 0);
-        fput(t, i->d, 0, 0);
-        if (single) put_mirror(t, i->d, 0);
+        int dd = fdst(t, i->d, 0, 0);                            /* the result straight into frD's register */
+        if (single) {
+            emit(t, sub ? a32_vsub(C_AL, 0, 0, b) : a32_vadd(C_AL, 0, 0, b));
+            emit(t, a32_vcvt_s_d(C_AL, 14, 0));
+            emit(t, a32_vcvt_d_s(C_AL, dd, 14));
+        } else emit(t, sub ? a32_vsub(C_AL, dd, 0, b) : a32_vadd(C_AL, dd, 0, b));
+        if (neg) neg_nonnan(t, dd);
+        fput(t, i->d, 0, dd);
+        if (single) put_mirror(t, i->d, dd);
         if (i->rc) cr1_fp(t);
         break;
     }
@@ -1683,9 +1706,10 @@ static void cr_use_def(const ppc_insn *i, uint8_t *use, uint8_t *def) {
 }
 static void cr_analyze(T *t) {
     int n = t->n;
-    uint8_t *use = calloc((size_t)n, 1), *def = calloc((size_t)n, 1), *in = calloc((size_t)n, 1);
-    uint8_t *exitu = calloc((size_t)n, 1);
-    t->crout = calloc((size_t)n, 1); t->fuse = calloc((size_t)n, 1);
+    size_t nn = n > 0 ? (size_t)n : 1;
+    uint8_t *use = calloc(nn, 1), *def = calloc(nn, 1), *in = calloc(nn, 1);
+    uint8_t *exitu = calloc(nn, 1);
+    t->crout = calloc(nn, 1); t->fuse = calloc(nn, 1);
     for (int k = 0; k < n; k++) {
         const ppc_insn *i = &t->ins[k];
         cr_use_def(i, &use[k], &def[k]);
@@ -1731,6 +1755,63 @@ static void cr_analyze(T *t) {
     free(use); free(def); free(in); free(exitu);
 }
 
+/* --------------------------------- registers whose entry value is used
+ *
+ * The prologue loads a cached register only if some path from the entry may
+ * read its value before writing it: an instruction's read, a call that stores
+ * it for the callee (its UC), or anything that stores every written register
+ * (exits, interrupt checks, helpers, unknown calls). */
+static void entry_liveness(T *t, uint32_t *live_g, uint64_t *live_l) {
+    int n = t->n;
+    size_t nn = n > 0 ? (size_t)n : 1;
+    uint32_t *ug = calloc(nn, 4), *dg = calloc(nn, 4), *ing = calloc(nn, 4);
+    uint64_t *ul = calloc(nn, 8), *dl = calloc(nn, 8), *inl = calloc(nn, 8);
+    for (int k = 0; k < n; k++) {
+        const ppc_insn *i = &t->ins[k];
+        uint32_t rg, wg; uint64_t rl, wl;
+        xl_insn_gprs(i, &rg, &wg);
+        xl_insn_lanes(i, &rl, &wl);
+        ug[k] = rg; ul[k] = rl; dg[k] = wg; dl[k] = wl;
+        int all = 0;
+        int is_b = i->op == OP_b || i->op == OP_bc;
+        if (is_b && i->lk && !(i->target == i->addr + 4 && (i->op == OP_b || ppc_bo_always(i->bo)))) {
+            int kind; xl_callsum cs;
+            resolve(t, i->target, &kind);
+            if (kind != XR_UNKNOWN && kind != XR_SAVEPOINT && t->x->callsum && t->x->callsum(t->x->user, i->target, &cs)) {
+                ug[k] |= cs.uc_g; ul[k] |= cs.uc_l;
+                dg[k] = 0; dl[k] = 0;            /* (a reload may happen only on the taken path: no kill) */
+            } else all = 1;
+        } else if (is_b && !i->lk) {
+            int tk = insn_index(t, i->target);
+            if (tk < 0 || tk <= k) all = 1;    /* out of the function, or a back-edge (interrupt check) */
+        } else if (!mir_safe(i)) all = 1;      /* returns, helpers, indirect calls ... */
+        if (falls_through(i) && (k + 1 == n || t->ins[k + 1].addr != i->addr + 4)) all = 1;   /* jumps on */
+        if (all) { ug[k] = ~0u; ul[k] = ~0ull; dg[k] = 0; dl[k] = 0; }
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int k = n - 1; k >= 0; k--) {
+            const ppc_insn *i = &t->ins[k];
+            uint32_t og = 0; uint64_t ol = 0;
+            if (falls_through(i) && k + 1 < n && t->ins[k + 1].addr == i->addr + 4) { og |= ing[k + 1]; ol |= inl[k + 1]; }
+            if ((i->op == OP_b || i->op == OP_bc) && !i->lk) {
+                int tk = insn_index(t, i->target);
+                if (tk >= 0) { og |= ing[tk]; ol |= inl[tk]; }
+            }
+            if (i->op == OP_bcctr && !i->lk && t->x->jumptable) {
+                const uint32_t *tg = NULL;
+                int nt = t->x->jumptable(t->x->user, i->addr, &tg);
+                for (int j = 0; j < nt; j++) { int tk = insn_index(t, tg[j]); if (tk >= 0) { og |= ing[tk]; ol |= inl[tk]; } }
+            }
+            uint32_t ng = ug[k] | (og & ~dg[k]);
+            uint64_t nl = ul[k] | (ol & ~dl[k]);
+            if (ng != ing[k] || nl != inl[k]) { ing[k] = ng; inl[k] = nl; changed = 1; }
+        }
+    }
+    *live_g = n ? ing[0] : ~0u; *live_l = n ? inl[0] : ~0ull;
+    free(ug); free(dg); free(ing); free(ul); free(dl); free(inl);
+}
+
 void xl_patch(xl_ctx *x, uint32_t *code, uint32_t base, uint32_t (*host_of)(void *user, uint32_t target), void *user) {
     for (size_t k = 0; k < x->nrelocs; k++) {
         uint32_t at = x->relocs[k].at, to = host_of(user, x->relocs[k].target);
@@ -1759,13 +1840,15 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         uint32_t rd, wr;
         xl_insn_gprs(&t.ins[k], &rd, &wr);
         t.written |= wr;
-        for (int g = 0; g < 32; g++) cnt[g] += (int)((rd >> g) & 1) + (int)((wr >> g) & 1);
+        for (uint32_t m = rd; m; m &= m - 1) cnt[__builtin_ctz(m)]++;
+        for (uint32_t m = wr; m; m &= m - 1) cnt[__builtin_ctz(m)]++;
         uint64_t frd, fwr;
         xl_insn_lanes(&t.ins[k], &frd, &fwr);
         t.fwritten |= fwr;
         uint64_t fcw = fwr;
         if (!x->no_mirror && mirror_op(t.ins[k].op)) fcw &= ~(2ull << (2 * t.ins[k].d));   /* ps1 deferred */
-        for (int l = 0; l < 64; l++) fcnt[l] += (int)((frd >> l) & 1) + (int)((fcw >> l) & 1);
+        for (uint64_t m = frd; m; m &= m - 1) fcnt[__builtin_ctzll(m)]++;
+        for (uint64_t m = fcw; m; m &= m - 1) fcnt[__builtin_ctzll(m)]++;
         t.label[k] = -1;
     }
     {                                       /* branch targets start basic blocks */
@@ -1831,8 +1914,11 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         mov32(&t, RMEM, x->env->gk_mem_ptr);
         emit(&t, a32_ldst_i(C_AL, 1, 0, RMEM, RMEM, 0));
     }
-    for (int g = 0; g < 32; g++) if (t.host[g] >= 0) ldr_c(&t, t.host[g], OFF_R(g));
-    reload_fprs(&t, 0);
+    uint32_t live_g = ~0u; uint64_t live_l = ~0ull;
+    if (!x->no_entry_live && !x->old_frame) entry_liveness(&t, &live_g, &live_l);
+    for (int g = 0; g < 32; g++) if (t.host[g] >= 0 && (live_g >> g & 1)) ldr_c(&t, t.host[g], OFF_R(g));
+    for (int n = 0; n < 32; n++) for (int q = 0; q < 2; q++)
+        if (t.fh[n][q] >= 0 && (live_l >> (2 * n + q) & 1)) vld(&t, t.fh[n][q], foff(n, q));
 
     for (int k = 0; k < t.n && !t.fail; k++) {
         t.cur = k;
@@ -1842,8 +1928,8 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
             else {
                 uint64_t lr, lw;
                 xl_insn_lanes(&t.ins[k], &lr, &lw);
-                for (int n = 0; n < 32; n++) {
-                    if (!(t.mir >> n & 1)) continue;
+                for (uint32_t pend = t.mir; pend; pend &= pend - 1) {
+                    int n = __builtin_ctz(pend);
                     if ((lr >> (2 * n + 1) & 1) || ((lw >> (2 * n) & 1) && !(lw >> (2 * n + 1) & 1))) mir_resolve(&t, n);
                     else if (lw >> (2 * n + 1) & 1) t.mir &= ~(1u << n);   /* both lanes rewritten */
                 }
@@ -1851,6 +1937,7 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         }
         size_t res1 = x->n;
         t.label[k] = (long)x->n;
+        if (x->on_insn) x->on_insn(x->user, t.ins[k].addr, res0);
         if (k == 0 || t.is_target[k] || (k > 0 && t.ins[k - 1].addr + 4 != t.ins[k].addr)) t.fl_ok = 0;
         if (x->prof_base && (k == 0 || t.is_target[k] || is_branch_op(t.ins[k - 1].op))) {
             /* a new basic block: count its runs (r3 and r12 are free between instructions) */

@@ -80,8 +80,10 @@ typedef struct {
     int no_cr_elim;               /* store every compare result (CR field), even unread ones */
     int no_mirror;                /* write ps1 with every single-precision result at once */
     int no_cold;                  /* tests: slow paths inline */
+    int no_entry_live;            /* tests: the prologue loads every cached register */
     int no_direct;                /* tests: loads and stores through r0 / r1 */
     int old_frame;                /* tests: every function pushes r3-r11 and sets r10/r11 itself */
+    void (*on_insn)(void *user, uint32_t guest, size_t pos);   /* tests: where each instruction's code starts */
     /* targets of the switch table at a bctr (sorted), or 0 if none is known */
     int (*jumptable)(void *user, uint32_t bctr, const uint32_t **targets);
     void *user;

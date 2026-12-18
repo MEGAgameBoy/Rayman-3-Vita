@@ -187,12 +187,16 @@ static const xs_regs RS_ABI_W = { 0x1FF9u, 0x3FFFu, ~0u };      /* every volatil
 static const xs_regs RS_CTX_U = { (1u << 1) | (1u << 2) | (1u << 3) | (1u << 13), 0, 0 };
 static const xs_regs RS_ANCHORS = { (1u << 1) | (1u << 2) | (1u << 13), 0, 0 };
 
-static void lanes_to(xs_regs *r, uint64_t l) {
-    for (int n = 0; n < 32; n++) {
-        if (l >> (2 * n) & 1) r->f0 |= 1u << n;
-        if (l >> (2 * n + 1) & 1) r->f1 |= 1u << n;
-    }
+static uint32_t even_bits(uint64_t x) {          /* bits 0, 2, 4, ... packed into 0..31 */
+    x &= 0x5555555555555555ull;
+    x = (x | (x >> 1)) & 0x3333333333333333ull;
+    x = (x | (x >> 2)) & 0x0F0F0F0F0F0F0F0Full;
+    x = (x | (x >> 4)) & 0x00FF00FF00FF00FFull;
+    x = (x | (x >> 8)) & 0x0000FFFF0000FFFFull;
+    x = (x | (x >> 16)) & 0x00000000FFFFFFFFull;
+    return (uint32_t)x;
 }
+static void lanes_to(xs_regs *r, uint64_t l) { r->f0 |= even_bits(l); r->f1 |= even_bits(l >> 1); }
 
 void xs_summaries(const xs_sum_input *in, xs_summary *out) {
     const xa_result *r = in->ana;

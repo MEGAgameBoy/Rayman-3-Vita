@@ -62,9 +62,20 @@ static const xo_ent k_x4[] = {
     {624, OP_ps_merge11}, {1014, OP_dcbz_l}, {0, 0}};
 static const xo_ent k_x4q[] = {{6, OP_psq_lx}, {7, OP_psq_stx}, {38, OP_psq_lux}, {39, OP_psq_stux}, {0, 0}};
 
+/* xo -> op through a direct map built on first use (the decoder runs on
+ * every instruction several times at boot) */
 static int lookup(const xo_ent *t, unsigned xo) {
-    for (; t->op; t++) if (t->xo == xo) return t->op;
-    return 0;
+    static struct { const xo_ent *t; uint16_t map[1024]; } maps[12];
+    static int nmaps;
+    if (xo >= 1024) { for (; t->op; t++) if (t->xo == xo) return t->op; return 0; }
+    for (int k = 0; k < nmaps; k++) if (maps[k].t == t) return maps[k].map[xo];
+    if (nmaps == (int)(sizeof maps / sizeof maps[0])) { for (; t->op; t++) if (t->xo == xo) return t->op; return 0; }
+    int k = nmaps;
+    memset(maps[k].map, 0, sizeof maps[k].map);
+    for (const xo_ent *e = t; e->op; e++) if (e->xo < 1024 && !maps[k].map[e->xo]) maps[k].map[e->xo] = e->op;
+    maps[k].t = t;
+    nmaps = k + 1;
+    return maps[k].map[xo];
 }
 
 void ppc_decode(uint32_t w, uint32_t addr, ppc_insn *o) {

@@ -89,18 +89,21 @@ static uint32_t xl_idiv(uint32_t a, uint32_t b) {
     return (uint32_t)(a_ / b_);
 }
 static uint32_t xl_udiv(uint32_t a, uint32_t b) { return b ? a / b : 0u; }
-static uint32_t xl_slow_r8(uint32_t ea)  { return gk_mmio_read8(ea); }
-static uint32_t xl_slow_r16(uint32_t ea) { return gk_mmio_read16(ea); }
-static uint32_t xl_slow_r32(uint32_t ea) { return gk_mmio_read32(ea); }
+/* tests (XL_SLOWCOUNT under qemu): how often the slow paths run */
+static uint32_t s_slow_cnt[8];       /* reads, pipe writes, other writes, psq_l, psq_st */
+#define XL_COUNT(k) (s_slow_cnt[k]++)
+static uint32_t xl_slow_r8(uint32_t ea)  { XL_COUNT(0); return gk_mmio_read8(ea); }
+static uint32_t xl_slow_r16(uint32_t ea) { XL_COUNT(0); return gk_mmio_read16(ea); }
+static uint32_t xl_slow_r32(uint32_t ea) { XL_COUNT(0); return gk_mmio_read32(ea); }
 /* GMW's slow branch: the write-gather pipe inline, other registers through the devices */
 extern uint8_t *gk_gp_wp, *gk_gp_lim;
 void gc_fifo_flush(void);
 #define XL_PIPE(e) (((e) & 0x3FFF8000u) == 0x0C008000u)
 #define XL_GP_PUT(T, b) do { uint8_t *p_ = gk_gp_wp; T b_ = (b); memcpy(p_, &b_, sizeof(T)); p_ += sizeof(T); gk_gp_wp = p_; \
     if (p_ >= gk_gp_lim) gc_fifo_flush(); } while (0)
-static void xl_slow_w8(uint32_t ea, uint32_t v)  { if (XL_PIPE(ea)) XL_GP_PUT(uint8_t, (uint8_t)v); else gk_mmio_write8(ea, (uint8_t)v); }
-static void xl_slow_w16(uint32_t ea, uint32_t v) { if (XL_PIPE(ea)) XL_GP_PUT(uint16_t, __builtin_bswap16((uint16_t)v)); else gk_mmio_write16(ea, (uint16_t)v); }
-static void xl_slow_w32(uint32_t ea, uint32_t v) { if (XL_PIPE(ea)) XL_GP_PUT(uint32_t, __builtin_bswap32(v)); else gk_mmio_write32(ea, v); }
+static void xl_slow_w8(uint32_t ea, uint32_t v)  { XL_COUNT(XL_PIPE(ea) ? 1 : 2); if (XL_PIPE(ea)) XL_GP_PUT(uint8_t, (uint8_t)v); else gk_mmio_write8(ea, (uint8_t)v); }
+static void xl_slow_w16(uint32_t ea, uint32_t v) { XL_COUNT(XL_PIPE(ea) ? 1 : 2); if (XL_PIPE(ea)) XL_GP_PUT(uint16_t, __builtin_bswap16((uint16_t)v)); else gk_mmio_write16(ea, (uint16_t)v); }
+static void xl_slow_w32(uint32_t ea, uint32_t v) { XL_COUNT(XL_PIPE(ea) ? 1 : 2); if (XL_PIPE(ea)) XL_GP_PUT(uint32_t, __builtin_bswap32(v)); else gk_mmio_write32(ea, v); }
 static uint32_t xh_cr_pack(CPU *c) { return gk_cr_pack(c); }
 static void xh_cr_unpack(CPU *c, uint32_t v, uint32_t crm) { gk_cr_unpack(c, v, crm); }
 static uint32_t xh_xer_pack(CPU *c) { return gk_xer_pack(c); }
@@ -108,6 +111,7 @@ static void xh_xer_unpack(CPU *c, uint32_t v) { gk_xer_unpack(c, v); }
 static uint64_t xh_fctiw(CPU *c, double b, int tr) { return gk_fctiw(c, b, tr); }
 /* the quantized (non-float) halves of the generated code's GK_PSQ_LV and gk_psq_stv */
 static void xh_psq_l(CPU *c, uint32_t ea, uint32_t dwi) {
+    XL_COUNT(3);
     int d = dwi & 31, w = dwi >> 8 & 1, i = dwi >> 16 & 7;
     uint32_t g = c->gqr[i], t = (g >> 16) & 7, sc = (g >> 24) & 0x3F, z = (t == 4 || t == 6) ? 1 : 2;
     double v0 = gk_psq_read1(t, sc, ea);
@@ -115,6 +119,7 @@ static void xh_psq_l(CPU *c, uint32_t ea, uint32_t dwi) {
     c->f[d].ps0 = v0; c->f[d].ps1 = v1;
 }
 static void xh_psq_st(CPU *c, uint32_t ea, uint32_t dwi) {
+    XL_COUNT(4);
     int d = dwi & 31, w = dwi >> 8 & 1, i = dwi >> 16 & 7;
     gk_psq_stv(c, c->f[d].ps0, c->f[d].ps1, ea, w, i);
 }
@@ -198,11 +203,16 @@ static uint32_t resolve(void *user, uint32_t addr, int *kind) {
     return 0;
 }
 /* FPR masks (ps0, ps1) -> the translator's lanes (bit 2n, 2n + 1) */
-static uint64_t lanes_of(uint32_t f0, uint32_t f1) {
-    uint64_t l = 0;
-    for (int n = 0; n < 32; n++) l |= (uint64_t)(f0 >> n & 1) << (2 * n) | (uint64_t)(f1 >> n & 1) << (2 * n + 1);
-    return l;
+static uint64_t spread(uint32_t v) {               /* bit n -> bit 2n */
+    uint64_t x = v;
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFFull;
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FFull;
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0Full;
+    x = (x | (x << 2)) & 0x3333333333333333ull;
+    x = (x | (x << 1)) & 0x5555555555555555ull;
+    return x;
 }
+static uint64_t lanes_of(uint32_t f0, uint32_t f1) { return spread(f0) | spread(f1) << 1; }
 static int callsum(void *user, uint32_t target, xl_callsum *out) {
     (void)user;
     int k = func_index(target);
@@ -271,6 +281,11 @@ static uint32_t *s_prof_cnt, *s_prof_base_snap;
 static xl_ctx *s_prof_x;
 #define XL_PROF_BLOCKS (1u << 20)
 void xl_prof_frame(int frame) {
+    if (getenv("XL_SLOWCOUNT") && frame % 100 == 0) {
+        host_log("slow paths in 100 frames: reads %u, pipe writes %u, other writes %u, psq_l %u, psq_st %u",
+                 s_slow_cnt[0], s_slow_cnt[1], s_slow_cnt[2], s_slow_cnt[3], s_slow_cnt[4]);
+        memset(s_slow_cnt, 0, sizeof s_slow_cnt);
+    }
     static int from = -2;
     if (from == -2) from = getenv("XL_PROF_FROM") ? atoi(getenv("XL_PROF_FROM")) : -1;
     if (!s_prof_cnt || frame != from) return;

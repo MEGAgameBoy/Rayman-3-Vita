@@ -405,6 +405,7 @@ int main(int argc, char **argv) {
      * undefined (cr0, cr1, cr5-cr7) are compared only with XT_NOCRELIM=1 */
     x.no_cr_elim = getenv("XT_NOCRELIM") != NULL;
     x.no_mirror = getenv("XT_NOMIRROR") != NULL;
+    x.no_flag_fusion = getenv("XT_NOFLAGS") != NULL;
     x.no_fpr_cache = getenv("XT_NOFPR") != NULL;
     x.no_direct = getenv("XT_NODIRECT") != NULL;
     uint8_t crmask[8] = { 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0 };
