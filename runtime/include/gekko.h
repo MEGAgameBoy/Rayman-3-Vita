@@ -154,6 +154,13 @@ GK_INLINE void MW64(uint32_t ea, uint64_t v) {
  * through a byte pointer may alias it. Accesses relative to r1 (stack) or
  * r2/r13 (small data) always hit MEM1 and skip the MMIO check (S*), which
  * leaves a mask, a byte swap and the load or store. */
+/* the write-gather pipe's buffer: write position and limit, side by side
+ * (the translated code appends pipe stores with one base register) */
+typedef struct { uint8_t *wp, *lim; } gk_gp_ptrs;
+extern gk_gp_ptrs gk_gp;
+#define gk_gp_wp (gk_gp.wp)
+#define gk_gp_lim (gk_gp.lim)
+void gc_fifo_flush(void);
 #ifdef GK_GEN
 #ifdef GK_FLAT_MEMORY                   /* test harness: the whole 32-bit space is guest memory */
 #define GK_HOSTL(ea)   (gk_mb + (uint32_t)(ea))
@@ -185,8 +192,6 @@ void gk_census_slow(void);
  * vertex index the game sends goes through it, a few hundred thousand stores
  * per frame. Appended inline to the runtime's buffer instead of going through
  * two calls (gk_mmio_write*, then the pipe code). */
-extern uint8_t *gk_gp_wp, *gk_gp_lim;
-void gc_fifo_flush(void);
 #define GK_PIPE(e) (((e) & 0x3FFF8000u) == 0x0C008000u)
 #define GK_GP_PUT(T, b) do { uint8_t *p_ = gk_gp_wp; T b_ = (b); memcpy(p_, &b_, sizeof(T)); p_ += sizeof(T); gk_gp_wp = p_; \
     if (GK_UNLIKELY(p_ >= gk_gp_lim)) gc_fifo_flush(); } while (0)

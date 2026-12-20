@@ -27,7 +27,7 @@
 
 /* ---- runtime symbols the generated code uses */
 uint8_t *gk_mem;                          /* gk_irq_flag is the word below it: always set here */
-uint8_t *gk_gp_wp, *gk_gp_lim;
+gk_gp_ptrs gk_gp;
 
 static sigjmp_buf s_jb;
 static int s_irqs, s_irq_limit = 64;
@@ -404,6 +404,7 @@ int main(int argc, char **argv) {
         .fn_idiv = (uint32_t)xl_idiv, .fn_udiv = (uint32_t)xl_udiv,
         .fn_slow_r8 = (uint32_t)xl_slow_r8, .fn_slow_r16 = (uint32_t)xl_slow_r16, .fn_slow_r32 = (uint32_t)xl_slow_r32,
         .fn_slow_w8 = (uint32_t)xl_slow_w8, .fn_slow_w16 = (uint32_t)xl_slow_w16, .fn_slow_w32 = (uint32_t)xl_slow_w32,
+        .gp_ptrs = getenv("XT_NOPIPE") ? 0 : (uint32_t)&gk_gp, .fn_fifo_flush = (uint32_t)gc_fifo_flush,
     };
     xl_ctx x = { .env = &env, .guest_ptr = guest_ptr, .resolve = resolve, .callsum = callsum, .jumptable = jumptable };
     /* unread compare results are not stored: the fields a function may leave

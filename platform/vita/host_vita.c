@@ -337,7 +337,10 @@ static void exec_reserve(void) {
     s_code = s_vm.base ? &s_vm : NULL;
 #ifdef R3V_KUBRIDGE
     int unk[2];
-    if (want && !strcmp(want, "vm")) host_log("executable memory: kubridge not used (R3V_CODEMEM=vm)");
+    /* kubridge only on request (R3V_CODEMEM=kubridge) or to time it (R3V_MEMBENCH=1):
+     * its block ran code no faster than the VM block (log fc9131ff) */
+    const char *mbe = getenv("R3V_MEMBENCH");
+    if (!(want && !strcmp(want, "kubridge")) && !(mbe && atoi(mbe) != 0)) { }
     else if (_vshKernelSearchModuleByName("kubridge", unk) < 0) host_log("executable memory: kubridge is not loaded");
     else {
         size_t size = s_vm.base ? s_vm.size : (size_t)16 << 20;
@@ -522,13 +525,15 @@ static const char k_config_template[] =
     "#R3V_WORKERS=0\n"
     "#R3V_FAST=0\n"
     "\n"
-    "# Memory for the translated code: vm (a VM block) or kubridge (an ordinary\n"
-    "# executable block; needs the kubridge plugin). By default both are timed at\n"
-    "# start-up when kubridge is loaded and the faster one is kept\n"
-    "#R3V_CODEMEM=vm\n"
+    "# Memory for the translated code: vm (a VM block, the default) or kubridge (an\n"
+    "# ordinary executable block; needs the kubridge plugin; measured no faster)\n"
+    "#R3V_CODEMEM=kubridge\n"
     "\n"
-    "# Start-up memory timings in the log (about half a second); 0 = skip them\n"
-    "#R3V_MEMBENCH=0\n"
+    "# Start-up memory timings in the log (about 2 seconds)\n"
+    "#R3V_MEMBENCH=1\n"
+    "\n"
+    "# Time profile of the game's functions in the log (costs about 3%); 0 = off\n"
+    "#R3V_PROFILE=0\n"
     "\n"
     "# Sound (AX audio emulation); 0 = silent\n"
     "#R3V_AX=0\n"

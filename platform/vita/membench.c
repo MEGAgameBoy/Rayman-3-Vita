@@ -143,14 +143,19 @@ static float code_in(const vita_codemem *m, int k, uint32_t *scratch) {
     return time_chain((chain_fn)(void *)m->base, n);
 }
 
+/* R3V_MEMBENCH=1: the timings (about 2 s at start-up). They showed the VM
+ * block, a kubridge block and the eboot text run code at the same speed, so
+ * they are off by default; the block types are always logged. */
 static int s_enabled = -1;
 static int enabled(void) {
-    if (s_enabled < 0) { const char *e = getenv("R3V_MEMBENCH"); s_enabled = !(e && atoi(e) == 0); }
+    if (s_enabled < 0) { const char *e = getenv("R3V_MEMBENCH"); s_enabled = e && atoi(e) != 0; }
     return s_enabled;
 }
 
 int vita_membench_early(const vita_codemem *vm, const vita_codemem *ku) {
     int choice = ku && ku->base && !(vm && vm->base) ? 1 : 0;
+    if (vm && vm->base) blockinfo("VM block", vm->base);
+    if (ku && ku->base) blockinfo("kubridge RX block", ku->base);
     if (!enabled()) return choice;
     uint64_t t_start = now_us();
     int stack_probe;
@@ -159,8 +164,6 @@ int vita_membench_early(const vita_codemem *vm, const vita_codemem *ku) {
     blockinfo("eboot data", (void *)&s_sink);
     blockinfo("heap", heap_probe);
     blockinfo("stack", &stack_probe);
-    if (vm && vm->base) blockinfo("VM block", vm->base);
-    if (ku && ku->base) blockinfo("kubridge RX block", ku->base);
     free(heap_probe);
 
     char line[300];

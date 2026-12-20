@@ -134,7 +134,7 @@ static uint8_t s_gp[GP_CAP + 16];
 /* the write position is shared with the generated code, which appends pipe
  * stores inline (gekko.h, GK_GP_PUT) and calls gc_fifo_flush when it passes
  * the limit */
-uint8_t *gk_gp_wp = s_gp, *gk_gp_lim = s_gp + GP_CAP;
+gk_gp_ptrs gk_gp = { s_gp, s_gp + GP_CAP };
 uint32_t gk_gp_writes;                          /* stats: bytes through the pipe */
 
 void gc_fifo_flush(void) {
@@ -1684,7 +1684,43 @@ __attribute__((noinline)) void gk_irq(CPU *restrict c) {
     }
 }
 
-void gc_timer_cb(void *arg) { (void)arg; s_hot_tick = 1; gk_irq_flag = 1; }
+/* Device time profile (self-translating build): the translated code stores
+ * the running function's number at guest RAM base - 40 (on entry and after
+ * each call it makes); the 1 kHz timer samples it. */
+uint32_t *gc_prof_counts; int gc_prof_n;
+static uint32_t s_prof_total, s_prof_idle;
+__attribute__((weak)) uint32_t xl_func_start(int id);
+void gc_prof_report(void) {
+    if (!gc_prof_counts || s_prof_total < 200) return;
+    int top[14], nt = 0;
+    for (int k = 0; k < 14; k++) {
+        int best = -1;
+        for (int i = 0; i < gc_prof_n; i++) {
+            if (!gc_prof_counts[i]) continue;
+            int used = 0; for (int j = 0; j < nt; j++) if (top[j] == i) used = 1;
+            if (!used && (best < 0 || gc_prof_counts[i] > gc_prof_counts[best])) best = i;
+        }
+        if (best < 0) break;
+        top[nt++] = best;
+    }
+    char line[480];
+    int o = snprintf(line, sizeof line, "perf:   time profile (%u samples, idle %u%%):", (unsigned)s_prof_total, (unsigned)(100u * s_prof_idle / s_prof_total));
+    for (int j = 0; j < nt && o < 440; j++)
+        o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %.1f%%", (unsigned)(xl_func_start ? xl_func_start(top[j]) : 0),
+                      100.0 * gc_prof_counts[top[j]] / s_prof_total);
+    host_log("%s", line);
+    memset(gc_prof_counts, 0, sizeof *gc_prof_counts * (size_t)gc_prof_n);
+    s_prof_total = s_prof_idle = 0;
+}
+void gc_timer_cb(void *arg) {
+    (void)arg;
+    if (gc_prof_counts && gk_mem) {
+        if (s_in_idle) s_prof_idle++;
+        else { uint32_t id = ((volatile uint32_t *)gk_mem)[-10]; if (id < (uint32_t)gc_prof_n) gc_prof_counts[id]++; }
+        s_prof_total++;
+    }
+    s_hot_tick = 1; gk_irq_flag = 1;
+}
 
 uint64_t gk_idle_us;                        /* time the guest spent idle (stats) */
 #if !defined(__vita__)

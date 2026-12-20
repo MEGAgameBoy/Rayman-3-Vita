@@ -43,6 +43,9 @@ typedef struct {
     uint32_t fn_slow_r8, fn_slow_r16, fn_slow_r32;     /* uint32_t f(uint32_t ea) */
     uint32_t fn_slow_w8, fn_slow_w16, fn_slow_w32;     /* void f(uint32_t ea, uint32_t v) */
     uint32_t helper[XH_COUNT];
+    /* the write-gather pipe inline (0 = through fn_slow_w*): &gk_gp (write
+     * position, limit) and void gc_fifo_flush(void) */
+    uint32_t gp_ptrs, fn_fifo_flush;
 } xl_env;
 
 /* A call's register traffic. Translated functions keep r4-r11 and d8-d15
@@ -64,6 +67,7 @@ typedef struct {
     int unchecked;                /* loads/stores skip the hardware-register test */
     const uint32_t *addrs;        /* its reachable instructions, sorted (analyze.h); */
     int naddrs;                   /* NULL: every word of [start, end) */
+    int id;                       /* profile mark (xl_ctx.profile_marks): the function's number */
 } xl_func;
 
 typedef struct {
@@ -84,7 +88,11 @@ typedef struct {
     int no_entry_live;            /* tests: the prologue loads every cached register */
     int no_loop_collapse;
     int no_jt_index;
-    int no_forms;                 /* tests: add/subf, rlwinm, stwu through temporaries as before */              /* tests: switch tables as compare chains */         /* tests: run cache maintenance loops round by round */
+    int no_forms;
+    int no_pipe_inline;           /* tests: pipe stores through fn_slow_w* */
+    /* device profile: each function stores its id (xl_func.id) at guest RAM
+     * base - 40 on entry and after each call it makes; a timer samples it */
+    int profile_marks;                 /* tests: add/subf, rlwinm, stwu through temporaries as before */              /* tests: switch tables as compare chains */         /* tests: run cache maintenance loops round by round */
     int flat_weights;             /* tests: register choice by plain use counts (no loop weighting) */
     int no_direct;                /* tests: loads and stores through r0 / r1 */
     int old_frame;                /* tests: every function pushes r3-r11 and sets r10/r11 itself */

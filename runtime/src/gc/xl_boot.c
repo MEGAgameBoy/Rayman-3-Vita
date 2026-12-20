@@ -96,7 +96,6 @@ static uint32_t xl_slow_r8(uint32_t ea)  { XL_COUNT(0); return gk_mmio_read8(ea)
 static uint32_t xl_slow_r16(uint32_t ea) { XL_COUNT(0); return gk_mmio_read16(ea); }
 static uint32_t xl_slow_r32(uint32_t ea) { XL_COUNT(0); return gk_mmio_read32(ea); }
 /* GMW's slow branch: the write-gather pipe inline, other registers through the devices */
-extern uint8_t *gk_gp_wp, *gk_gp_lim;
 void gc_fifo_flush(void);
 #define XL_PIPE(e) (((e) & 0x3FFF8000u) == 0x0C008000u)
 #define XL_GP_PUT(T, b) do { uint8_t *p_ = gk_gp_wp; T b_ = (b); memcpy(p_, &b_, sizeof(T)); p_ += sizeof(T); gk_gp_wp = p_; \
@@ -254,6 +253,7 @@ static uint32_t s_code_base;
 /* host code address -> guest function, for the loop sampler (hw.c) */
 static uint32_t *s_fn_host, s_fn_end;      /* the functions' C entries in code order; the end of their code */
 static int *s_fn_order;                     /* function index of each s_fn_host entry */
+uint32_t xl_func_start(int id) { return id >= 0 && id < S.ana.nfuncs ? S.ana.funcs[id].start : 0; }
 uint32_t xl_guest_of_host(uintptr_t pc) {
     if (!s_fn_host || pc < s_fn_host[0] || pc >= s_fn_end) return 0;
     int lo = 0, hi = S.ana.nfuncs - 1;
@@ -360,6 +360,7 @@ int xl_boot_translate(uint32_t dol_off) {
         .fn_idiv = (uint32_t)xl_idiv, .fn_udiv = (uint32_t)xl_udiv,
         .fn_slow_r8 = (uint32_t)xl_slow_r8, .fn_slow_r16 = (uint32_t)xl_slow_r16, .fn_slow_r32 = (uint32_t)xl_slow_r32,
         .fn_slow_w8 = (uint32_t)xl_slow_w8, .fn_slow_w16 = (uint32_t)xl_slow_w16, .fn_slow_w32 = (uint32_t)xl_slow_w32,
+        .gp_ptrs = (uint32_t)&gk_gp, .fn_fifo_flush = (uint32_t)gc_fifo_flush,
         .helper = {
             [XH_cr_pack] = (uint32_t)xh_cr_pack, [XH_cr_unpack] = (uint32_t)xh_cr_unpack,
             [XH_xer_pack] = (uint32_t)xh_xer_pack, [XH_xer_unpack] = (uint32_t)xh_xer_unpack,
@@ -392,6 +393,16 @@ int xl_boot_translate(uint32_t dol_off) {
     if (getenv("XL_NOJTINDEX")) x.no_jt_index = 1;
     if (getenv("XL_FLATW")) x.flat_weights = 1;
     if (getenv("XL_NOFORMS")) x.no_forms = 1;
+    if (getenv("XL_NOPIPE")) x.no_pipe_inline = 1;
+    {   /* device time profile, on unless R3V_PROFILE=0 (about 3% slower) */
+        const char *pe = getenv("R3V_PROFILE");
+        extern uint32_t *gc_prof_counts; extern int gc_prof_n;
+        if (!(pe && atoi(pe) == 0)) {
+            x.profile_marks = 1;
+            gc_prof_n = S.ana.nfuncs;
+            gc_prof_counts = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+        }
+    }
     if (getenv("XL_NOPLAIN")) s_no_plain = 1;
     if (getenv("XL_PROFILE")) {
         s_prof_cnt = (uint32_t *)calloc(XL_PROF_BLOCKS, 4);
@@ -421,7 +432,7 @@ int xl_boot_translate(uint32_t dol_off) {
         int k = order[o];
         if (o == nhot_placed) hot_words = x.n;
         const xa_func *f = &S.ana.funcs[k];
-        xl_func xf = { f->start, f->end, is_unchecked(f->start), f->addrs, f->naddrs };
+        xl_func xf = { f->start, f->end, is_unchecked(f->start), f->addrs, f->naddrs, k };
         entry[k] = xl_translate(&x, &xf);
         if (entry[k] < 0) {
             if (refused++ < 8) host_log("translator: %08x not translated: %s at %08x", (unsigned)f->start, x.error, (unsigned)x.error_addr);

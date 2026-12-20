@@ -1280,3 +1280,36 @@ picture depends on real time.
 The headless runner uses real time, so frames that depend on timing can differ between
 runs. The reference frames of round seventeen no longer reproduce with the same old
 binary; new reference: `fr_g9`.
+
+## Round nineteen: the code memory is not the problem (device log fc9131ff)
+
+The start-up timings answered round eighteen's question. The VM block, a kubridge RX
+block and the eboot's text all have the same block type (0c20d050, normal cached
+memory) and run the same chain of code at the same speed at every footprint (16 KB:
+35 ns per 32-byte block, 128-512 KB: 73-78 ns, 2 MB: 98 ns, 8 MB: 122 ns). Data loads
+from the heap, the VM block and guest RAM cost the same too: about 9 ns from L1, 57 ns
+from L2 (which holds 512 KB but not 2 MB), 160-270 ns beyond. The timings are now off by
+default (`R3V_MEMBENCH=1`), and kubridge is used only with `R3V_CODEMEM=kubridge`.
+
+The level ran at 9-17 fps (heavier scenes than last time: up to 72K vertices a frame).
+
+Under qemu the game thread spent 68% of level 1 in one loop: a busy wait for the GPU's
+draw-sync token at the end of each frame (`GXSetDrawSync` then reading the token until
+it comes back). The GX thread is slow under qemu, so the qemu CPU-time comparison of
+round eighteen measured mostly that wait, not the code. On the Vita the loop sampler
+never shows that loop, so there the game thread really is computing.
+
+Changes:
+- Write-gather pipe stores are appended inline in the translated code (as the generated
+  C does): the store's slow path tests for 0xCC008000 and writes to `gk_gp` (now one
+  struct: write position and limit) without calling a C helper, and without saving
+  d16-d31 around the call. Level 1 under qemu sends about 30K pipe stores a frame.
+  `XL_NOPIPE=1` turns it off.
+- A device time profile: every translated function stores its number at guest RAM base
+  - 40 on entry and after each call it makes, and the 1 kHz timer samples it
+  (`perf:   time profile` in the log, top functions by share of time, idle share).
+  About 3% slower; `R3V_PROFILE=0` turns it off.
+
+Under qemu (game thread CPU time, level 1 frames 3100-3450, GX on its own thread): 29.3 s
+(round seventeen's code) -> 25.8 s. With the GX work on the game thread
+(`R3V_GX_THREAD=0`, frames 3100-3400): GCC build 26.5 s, translator 24.8 s.

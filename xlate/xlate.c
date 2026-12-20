@@ -179,6 +179,12 @@ static void call_abs(T *t, uint32_t fn) {
     emit(t, a32_blx_r(C_AL, R12));
     if (t->nhi) emit(t, a32_vpop(16, t->nhi));
 }
+/* device profile: the running function's id at guest RAM base - 40 */
+static void prof_mark(T *t) {
+    if (!t->x->profile_marks) return;
+    emit(t, a32_movw(C_AL, R12, (uint32_t)t->f->id & 0xFFFF));
+    emit(t, a32_ldst_i(C_AL, 0, 0, R12, RMEM, -40));
+}
 /* a host call after which the cached registers are reloaded anyway */
 static void call_raw(T *t, uint32_t fn) { mov32(t, R12, fn); emit(t, a32_blx_r(C_AL, R12)); }
 
@@ -277,6 +283,35 @@ static void load_to(T *t, int size, int sign, int unchk, int rd) {
 }
 static void load(T *t, int size, int sign, int unchk) { load_to(t, size, sign, unchk, R0); }
 /* store the low size bytes of register v (not r0, r2 or r3) to ea (R0) (GMW / SMW) */
+/* in out-of-line code: a branch to patch later with patch_here (relative,
+ * so it stays right when the code moves after the epilogue) */
+static size_t br_later(T *t, int cond) { size_t at = t->x->n; emit(t, a32_b(cond, 0)); return at; }
+static void patch_here(T *t, size_t at) {
+    t->x->code[at] = (t->x->code[at] & 0xFF000000u) | ((uint32_t)(t->x->n - at - 2) & 0xFFFFFF);
+}
+/* the write-gather pipe inline, as GK_GP_PUT: R2 = ea & 0x3FFFFFFF; when
+ * (R2 & 0x3FFF8000) == 0x0C008000, append v (byte-swapped) to gk_gp and
+ * flush when the limit is passed; otherwise branch to the returned
+ * placeholder. Uses r3, r12, lr (lr is saved by every frame). */
+static size_t pipe_inline(T *t, int size, int v) {
+    const xl_env *e = t->x->env;
+    emit(t, a32_dp_r(C_AL, DP_MOV, 0, R3, 0, R2, SH_LSR, 15));
+    emit(t, a32_dp_i(C_AL, DP_SUB, 0, R3, R3, a32_imm(0x1800)));
+    emit(t, a32_dp_i(C_AL, DP_CMP, 1, 0, R3, 1));
+    size_t other = br_later(t, C_NE);
+    mov32(t, R12, e->gp_ptrs);
+    emit(t, a32_ldst_i(C_AL, 1, 0, R3, R12, 0));                    /* wp */
+    if (size == 4) { emit(t, a32_rev(C_AL, LR, v)); emit(t, 0xE4800004u | (uint32_t)R3 << 16 | (uint32_t)LR << 12); }   /* str lr, [r3], #4 */
+    else if (size == 2) { emit(t, a32_rev16(C_AL, LR, v)); emit(t, 0xE0C000B2u | (uint32_t)R3 << 16 | (uint32_t)LR << 12); }   /* strh lr, [r3], #2 */
+    else emit(t, 0xE4C00001u | (uint32_t)R3 << 16 | (uint32_t)v << 12);   /* strb v, [r3], #1 */
+    emit(t, a32_ldst_i(C_AL, 0, 0, R3, R12, 0));
+    emit(t, a32_ldst_i(C_AL, 1, 0, LR, R12, 4));                    /* lim */
+    emit(t, a32_dp_r(C_AL, DP_CMP, 1, 0, R3, LR, SH_LSL, 0));
+    size_t ok = br_later(t, C_CC);
+    call_abs(t, e->fn_fifo_flush);
+    patch_here(t, ok);
+    return other;
+}
 static void store_v(T *t, int size, int unchk, int v) {
     int s = -1, ea = t->ea; t->ea = R0;
     if (unchk) {
@@ -285,9 +320,17 @@ static void store_v(T *t, int size, int unchk, int v) {
         const xl_env *e = t->x->env;
         t->ea = ea; fast_test(t); t->ea = R0;
         cold_mark m = cold_begin(t, C_CS);
+        size_t other = (size_t)-1, done = (size_t)-1;
+        if (e->gp_ptrs && !t->x->no_pipe_inline) {
+            if (v == R3 || v == R12 || v == LR) { emit(t, a32_dp_r(C_AL, DP_MOV, 0, R1, 0, v, SH_LSL, 0)); v = R1; }
+            other = pipe_inline(t, size, v);
+            done = br_later(t, C_AL);
+            patch_here(t, other);
+        }
         if (ea != R0) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, ea, SH_LSL, 0));
         if (v != R1) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R1, 0, v, SH_LSL, 0));
         call_abs(t, size == 4 ? e->fn_slow_w32 : size == 2 ? e->fn_slow_w16 : e->fn_slow_w8);
+        if (done != (size_t)-1) patch_here(t, done);
         s = cold_end(t, m);
     }
     if (size == 4) { emit(t, a32_rev(C_AL, R3, v)); emit(t, a32_ldst_r(C_AL, 0, 0, R3, RMEM, R2)); }
@@ -424,6 +467,7 @@ static void idle_call(T *t) {
     spill_all(t);
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
     call_raw(t, t->x->env->fn_idle);
+    prof_mark(t);
     reload_all(t);
 }
 static void irq_check(T *t) {
@@ -434,6 +478,7 @@ static void irq_check(T *t) {
     spill_all(t);
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
     call_raw(t, t->x->env->fn_irq);
+    prof_mark(t);
     reload_all(t);
     cold_end(t, m);
 }
@@ -635,10 +680,12 @@ static void call_guest(T *t, uint32_t target) {
         emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
         emit_call(t, target, host ? XR_ABS : XR_DEFER, host);
         t->x->code[skip] = a32_b(C_NE, (int32_t)(t->x->n - skip - 2));
+        prof_mark(t);
         reload_all(t);
         return;
     }
     emit_call(t, target, kind, host);
+    prof_mark(t);
     if (!known) reload_all(t);
     else reload_mask(t, cs.w_g, cs.w_l | hi_lanes(t));       /* what it may have changed */
 }
@@ -667,6 +714,7 @@ static void call_indirect(T *t, int treg) {
     if (treg != R1) emit(t, a32_dp_r(C_AL, DP_MOV, 0, R1, 0, treg, SH_LSL, 0));
     emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
     call_raw(t, t->x->env->fn_call);
+    prof_mark(t);
     reload_all(t);
 }
 static void set_lr(T *t, uint32_t v) { mov32(t, R3, v); str_c(t, R3, OFF_LR); }
@@ -2064,6 +2112,7 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         mov32(&t, RMEM, x->env->gk_mem_ptr);
         emit(&t, a32_ldst_i(C_AL, 1, 0, RMEM, RMEM, 0));
     }
+    prof_mark(&t);
     uint32_t live_g = ~0u; uint64_t live_l = ~0ull;
     if (!x->no_entry_live && !x->old_frame) entry_liveness(&t, &live_g, &live_l);
     for (int g = 0; g < 32; g++) if (t.host[g] >= 0 && (live_g >> g & 1)) ldr_c(&t, t.host[g], OFF_R(g));

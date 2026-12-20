@@ -1310,6 +1310,7 @@ void gx_perf_report(void) {
                      (double)(gc_disc_bytes - db_last) / 1024.0 * 1e6 / dt, 100.0 * (double)(gc_disc_us - du_last) / dt);
         du_last = gc_disc_us; db_last = gc_disc_bytes; dr_last = gc_disc_reads;
         gc_hot_report();
+        { void gc_prof_report(void); gc_prof_report(); }
     }
 #ifdef R3V_HAVE_GL
     extern uint64_t gx_vwork_us;
