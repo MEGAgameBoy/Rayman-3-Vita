@@ -35,6 +35,14 @@ jobs:
       - name: Build the VPK
         run: bash scripts/build_release_vpk.sh build-release
 
+      - name: Check the game code file build (made-up code from tests/codefile, nothing from the game)
+        run: |
+          export VITASDK=$HOME/vitasdk PATH=$HOME/vitasdk/bin:$PATH
+          cmake -S . -B build-codefile -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake \
+                -DR3V_GEN=$PWD/tests/codefile
+          cmake --build build-codefile --target r3v_code_file
+          arm-vita-eabi-readelf -rW build-codefile/r3v_code.elf | awk '/R_ARM/ {print $3}' | sort | uniq -c
+
       - name: Keep the VPK
         uses: actions/upload-artifact@v4
         with:

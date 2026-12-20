@@ -1396,6 +1396,9 @@ start-up instead of translating.
   reads another one.
 - Builders: `scripts/build_game.sh --code-file`, `build_vpk_linux.sh --code`,
   `build_code_windows.bat`. The build artifact now carries the Windows builder.
+- CI builds a code file with VitaSDK from `tests/codefile`, a hand-written tree in the
+  shape of the generated code (nothing from the game), so the Vita toolchain's side
+  is checked on every push.
 
 Level 1's generated code makes a 14.6 MB file with 12.4 MB of code, 176K relocations
 and 47 runtime names. Under qemu-arm (ARM Linux cross compiler) it loads in 29 ms, and
