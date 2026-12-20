@@ -66,10 +66,39 @@ game runs on the same runtime as a personal build.
 3. For the GPU renderer, put `libshacccg.suprx` from your own Vita in `ur0:data/` (see
    below).
 
-It is built by GitHub Actions from this repository
+### Faster: the game code file (made on your PC)
+
+The release VPK runs faster with a game code file: the game's code compiled on your PC
+by GCC from your own disc, as in a personal build, but kept outside the VPK. With the
+file, the release VPK runs as fast as a personal build and starts sooner; without it,
+it translates the game itself as above.
+
+1. Drag your disc image onto `build_code_windows.bat` (from the release or the build
+   artifact; on Ubuntu or Debian: `bash build_vpk_linux.sh --code disc.iso`). Like the
+   VPK builder below, it runs in WSL; the first run takes 20-40 minutes.
+2. Copy `r3v_code.bin`, written next to the disc image, to `ux0:data/r3vita/`.
+3. Start the release VPK. `log.txt` says `game code: ... 8396 functions` when it uses
+   the file.
+
+The file must come from the same version of the source as the VPK (both carry the
+same version string, from `runtime/include/gekko.h`). A file made for another version,
+or from another version of the game, is ignored with the reason in `log.txt`, and the
+game is translated instead. Like the disc image, the file is made from your game: keep
+it to yourself. `R3V_CODE_FILE=0` in `config.txt` ignores it; `R3V_CODE_FILE=path` reads
+it from somewhere else.
+
+How it works: `cmake -DR3V_GEN=<generated code> --target r3v_code_file` compiles the
+generated C (`-fno-pic`, no unwind tables) and merges it with `ld -r` into one
+relocatable ARM ELF file; `tools/make_code_file.py` checks that it only needs the
+runtime names in `runtime/src/gc/xl_imports.txt` and relocation types the loader knows.
+At start-up `runtime/src/gc/xl_module.c` puts its code in the executable memory the
+translator would use and its data on the heap, applies the relocations, links calls to
+the runtime through small veneers, and takes the function table from the file.
+
+The release VPK is built by GitHub Actions from this repository
 (`.github/workflows/release-vpk.yml`, `scripts/build_release_vpk.sh`), with no disc
-involved. A personal build (below) is still faster for now: the generated C is
-compiled with GCC, while the translator's code is not tuned yet. How the translator is
+involved. Without the code file it is slower than a personal build: the generated C is
+compiled with GCC, while the translator's code is not as good yet. How the translator is
 checked: `xlate/test` runs every game function both ways under qemu-arm from random
 states. The two ways are the translator's ARM code and the generated C compiled for
 ARM. The test compares registers, memory, hardware writes and graphics data. Then the

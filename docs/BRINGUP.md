@@ -1362,3 +1362,42 @@ Changes that should only help:
   do not preempt the game thread.
 - No profile marks in the translated code by default (2 instructions after every
   call).
+
+## Round twenty-one: the game code file (device log f74ed175)
+
+What the measurements of round twenty said:
+- ScePerf is not available to homebrew: `sceSysmoduleLoadModule(SCE_SYSMODULE_PERF)`
+  returns 805a1000, so there are no CPU counters.
+- The game's main thread was already limited to core 0 (mask 10000); pinning it
+  changed nothing. The game's work runs on the first guest thread, which really ran
+  88-96% of the time in the level, was preempted by no other thread and never moved
+  between cores. The translated code is simply slower than the generated C compiled by
+  GCC (level 1, 45-60K vertices: 14.6 fps, against 22 fps for the PC-built VPK in
+  December).
+
+So the release VPK gets the GCC-compiled code without holding any of it: the player
+makes a game code file on a PC from their own disc, and the release VPK loads it at
+start-up instead of translating.
+- `cmake -DR3V_GEN=<gen> --target r3v_code_file` compiles the generated C (`-fno-pic`,
+  no unwind tables, `-fno-common`) with `runtime/src/gc/xl_module_abi.c` (the version
+  string) and merges the objects with `gcc -r -nostdlib` into one relocatable ARM ELF
+  file; `tools/make_code_file.py` refuses names outside
+  `runtime/src/gc/xl_imports.txt`, relocation types the loader does not apply, unwind
+  tables, common symbols, and more than 15 MB of code.
+- `runtime/src/gc/xl_module.c` (self-translating build): reads the sections it needs,
+  places the code in the executable memory block and the data on the heap, links
+  undefined names through the table generated from `xl_imports.txt`
+  (`tools/xl_imports.py`; calls go through 8-byte Thumb veneers `ldr.w pc, [pc]` after
+  the code), applies ABS32, REL32, Thumb and ARM call/jump/MOVW/MOVT relocations, then
+  takes `gk_func_table`, the image and REL tables from the file. The version string is
+  the first 16 hex digits of the SHA-1 of `gekko.h`, plus `-ff` with fast float
+  conversions. A missing, damaged or mismatched file is reported in the log and the
+  game is translated as before. `R3V_CODE_FILE=0` ignores the file; `R3V_CODE_FILE=path`
+  reads another one.
+- Builders: `scripts/build_game.sh --code-file`, `build_vpk_linux.sh --code`,
+  `build_code_windows.bat`. The build artifact now carries the Windows builder.
+
+Level 1's generated code makes a 14.6 MB file with 12.4 MB of code, 176K relocations
+and 47 runtime names. Under qemu-arm (ARM Linux cross compiler) it loads in 29 ms, and
+frames 0-1050 are the same as the GCC build's except the fades at 850 and 950, which
+depend on real time (they also differ between two runs of the same build).

@@ -39,7 +39,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Rayman3Vita-vpk
-          path: build-release/Rayman3Vita.vpk
+          path: |
+            build-release/Rayman3Vita.vpk
+            build_code_windows.bat
+            build_vpk_linux.sh
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -48,7 +51,7 @@ jobs:
         run: |
           notes=docs/release_notes.md
           [ -f "$notes" ] || { echo "Rayman 3 Vita $GITHUB_REF_NAME" > /tmp/notes.md; notes=/tmp/notes.md; }
-          files="build-release/Rayman3Vita.vpk build_vpk_windows.bat build_vpk_linux.sh"
+          files="build-release/Rayman3Vita.vpk build_code_windows.bat build_vpk_windows.bat build_vpk_linux.sh"
           # a release made on the website first (which makes the tag) gets the files added
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --clobber

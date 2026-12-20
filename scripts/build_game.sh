@@ -6,18 +6,21 @@
 #                     startup.png (280x158), optional pic0.png (960x544), 8-bit indexed PNGs.
 #                     Default: the project's own pictures
 #     --title NAME    LiveArea title (default "Rayman 3 Vita")
+#     --code-file     instead of a VPK, the game code file r3v_code.bin for the
+#                     release VPK (copy it to ux0:data/r3vita/ on the Vita)
 # Produces workdir/r3vita.vpk when VITASDK is set (see README, Requirements), plus
 # workdir/build/r3vita (SDL, if SDL2 is installed) and workdir/build/r3vita_headless.
 # Everything in workdir is derived from your game: keep it to yourself, never share
 # the VPK.
 set -e
-VITA_ONLY=0; ART=; TITLE=
+VITA_ONLY=0; ART=; TITLE=; CODE_FILE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --vita-only) VITA_ONLY=1; shift ;;
+    --code-file) CODE_FILE=1; VITA_ONLY=1; shift ;;
     --art) ART=${2:?--art needs a folder}; shift 2 ;;
     --title) TITLE=${2:?--title needs a name}; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
@@ -48,6 +51,17 @@ if [ "$VITA_ONLY" = 0 ]; then
   echo "== desktop build"
   cmake -S "$ROOT" -B "$WORK/build" -G Ninja -DR3V_GEN="$WORK/gen" > /dev/null
   ninja -j"$JOBS" -C "$WORK/build"
+fi
+
+if [ "$CODE_FILE" = 1 ]; then
+  echo "== game code file (the generated code is large: this takes a while)"
+  cmake -S "$ROOT" -B "$WORK/build-vita" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+        -DR3V_GEN="$WORK/gen" > /dev/null
+  ninja -j"$JOBS" -C "$WORK/build-vita" r3v_code_file
+  cp "$WORK/build-vita/r3v_code.bin" "$WORK/r3v_code.bin"
+  echo
+  echo "Game code file: $WORK/r3v_code.bin (for you only: it is code made from your game)"
+  exit 0
 fi
 
 if [ -n "$VITASDK" ]; then

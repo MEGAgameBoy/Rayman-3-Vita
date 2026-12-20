@@ -1,0 +1,73 @@
+# What the game code file (r3v_code.bin, built on a PC from the player's disc)
+# may call or read in the self-translating program. tools/xl_imports.py turns
+# this list into the program's table; tools/make_code_file.py refuses a code
+# file that needs anything else. "weak" names may be missing from a build.
+# the runtime (gekko.h, recomp.h)
+gk_mem
+gk_gp
+gk_call
+gk_dcbi
+gk_dcbz
+gk_dequant
+gk_quant
+gk_fres
+gk_frsqrte
+gk_get_tb
+gk_set_tb
+gk_idle
+gk_irq
+gk_mmio_read8
+gk_mmio_read16
+gk_mmio_read32
+gk_mmio_read64
+gk_mmio_write8
+gk_mmio_write16
+gk_mmio_write32
+gk_mmio_write64
+gk_mtspr
+gk_rfi
+gk_savepoint
+gk_sc
+gk_set_dec
+gk_set_fpscr
+gk_set_msr
+gk_trap
+gc_fifo_flush
+hle_OSLink
+hle_OSLoadContext
+hle_OSUnlink
+hle_fill_mem
+hle_memmove
+hle_vid_mc_blocks
+hle_vid_mc_copy
+hle_vid_mc_h
+hle_vid_mc_hv
+hle_vid_mc_v
+hle_vid_yuv2rgba
+# the C library and the compiler's helpers
+setjmp
+_setjmp weak
+memcpy
+memset
+memmove
+fma
+trunc
+truncf
+floor
+sqrt
+__aeabi_idiv
+__aeabi_uidiv
+__aeabi_idivmod
+__aeabi_uidivmod
+__aeabi_ldivmod
+__aeabi_uldivmod
+__aeabi_memcpy weak
+__aeabi_memcpy4 weak
+__aeabi_memcpy8 weak
+__aeabi_memset weak
+__aeabi_memset4 weak
+__aeabi_memset8 weak
+__aeabi_memclr weak
+__aeabi_memclr4 weak
+__aeabi_memclr8 weak
+__aeabi_memmove weak

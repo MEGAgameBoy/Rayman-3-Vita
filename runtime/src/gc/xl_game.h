@@ -27,3 +27,5 @@ extern const xl_game_cfg xl_cfg;
 void xl_boot_prepare(void);
 int xl_boot_rels(uint32_t fst_addr);
 int xl_boot_translate(uint32_t dol_off);
+/* the game code file made on a PC (xl_module.c): 1 when loaded */
+int xl_module_load(void);

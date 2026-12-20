@@ -58,7 +58,15 @@ if(R3V_XLATE)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml ${R3V_GAMECFG}
     DEPENDS ${CMAKE_SOURCE_DIR}/tools/xl_gamecfg.py ${CMAKE_SOURCE_DIR}/config/${R3V_GAME}.toml
     COMMENT "Translator config for ${R3V_GAME}")
-  list(APPEND R3V_RUNTIME xlate/xlate.c xlate/ppc.c xlate/analyze.c xlate/rel.c xlate/summary.c runtime/src/gc/xl_boot.c ${R3V_GAMECFG})
+  # the names a game code file (r3v_code.bin, made on a PC) may link to
+  set(R3V_IMPORTS ${CMAKE_BINARY_DIR}/xl_imports.c)
+  add_custom_command(OUTPUT ${R3V_IMPORTS}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/xl_imports.py ${CMAKE_SOURCE_DIR}/runtime/src/gc/xl_imports.txt ${R3V_IMPORTS}
+    DEPENDS ${CMAKE_SOURCE_DIR}/tools/xl_imports.py ${CMAKE_SOURCE_DIR}/runtime/src/gc/xl_imports.txt
+    COMMENT "Runtime links for the game code file")
+  set_source_files_properties(${R3V_IMPORTS} PROPERTIES COMPILE_OPTIONS "-fno-builtin;-w")
+  list(APPEND R3V_RUNTIME xlate/xlate.c xlate/ppc.c xlate/analyze.c xlate/rel.c xlate/summary.c runtime/src/gc/xl_boot.c
+       runtime/src/gc/xl_module.c ${R3V_IMPORTS} ${R3V_GAMECFG})
   set(R3V_GEN_LIB "")
 else()
   # generated code is large: build it with lighter optimisation and no warnings
@@ -90,6 +98,39 @@ if(R3V_FAST_FP)
     target_compile_definitions(r3v_gen PRIVATE GK_FAST_FP)
   endif()
   target_compile_definitions(r3v_runtime PRIVATE GK_FAST_FP)
+endif()
+
+# The game code file: the generated code compiled here, for the self-translating
+# program to load instead of translating (runtime/src/gc/xl_module.c). Both sides
+# carry the same version string, from gekko.h (what the generated code is built
+# against) and the float setting.
+file(SHA1 "${CMAKE_SOURCE_DIR}/runtime/include/gekko.h" R3V_GEKKO_SHA1)
+string(SUBSTRING "${R3V_GEKKO_SHA1}" 0 16 R3V_GEN_ABI)
+if(R3V_FAST_FP)
+  string(APPEND R3V_GEN_ABI "-ff")
+endif()
+if(R3V_XLATE)
+  set_property(SOURCE runtime/src/gc/xl_module.c APPEND PROPERTY COMPILE_DEFINITIONS R3V_GEN_ABI="${R3V_GEN_ABI}")
+else()
+  # cmake --build <dir> --target r3v_code_file  ->  <dir>/r3v_code.bin
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_library(r3v_code_objs OBJECT EXCLUDE_FROM_ALL ${R3V_GEN_SOURCES} runtime/src/gc/xl_module_abi.c)
+  target_include_directories(r3v_code_objs PRIVATE runtime/include ${R3V_GEN})
+  target_compile_options(r3v_code_objs PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing -fno-pic
+                         -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-common)
+  target_compile_definitions(r3v_code_objs PRIVATE R3V_GEN_ABI="${R3V_GEN_ABI}")
+  if(R3V_FAST_FP)
+    target_compile_definitions(r3v_code_objs PRIVATE GK_FAST_FP)
+  endif()
+  add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/r3v_code.bin
+    COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -o ${CMAKE_BINARY_DIR}/r3v_code.elf "$<TARGET_OBJECTS:r3v_code_objs>"
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/make_code_file.py ${CMAKE_BINARY_DIR}/r3v_code.elf
+            ${CMAKE_SOURCE_DIR}/runtime/src/gc/xl_imports.txt ${CMAKE_BINARY_DIR}/r3v_code.bin
+    DEPENDS r3v_code_objs "$<TARGET_OBJECTS:r3v_code_objs>" ${CMAKE_SOURCE_DIR}/tools/make_code_file.py
+            ${CMAKE_SOURCE_DIR}/runtime/src/gc/xl_imports.txt
+    COMMAND_EXPAND_LISTS
+    COMMENT "Game code file r3v_code.bin")
+  add_custom_target(r3v_code_file DEPENDS ${CMAKE_BINARY_DIR}/r3v_code.bin)
 endif()
 
 # GPU renderer (OpenGL ES 2): vitaGL on the Vita, EGL/GLESv2 (Mesa) on desktop

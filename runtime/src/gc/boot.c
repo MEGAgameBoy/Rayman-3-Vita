@@ -221,8 +221,9 @@ int gc_boot(const char *disc_path) {
     uint32_t bi2_addr = (fst_addr - 0x2000) & ~31u;
     gc_disc_read(0x440, gk_mem + (bi2_addr & 0x01FFFFFF), 0x2000);
 #ifdef R3V_XLATE
-    /* the REL modules on the disc, then main.dol and them to ARM code */
-    if (!xl_boot_rels(fst_addr) || !xl_boot_translate(dol_off)) return 0;
+    /* the game code file made on a PC from this disc, if there is one; if not,
+     * the REL modules on the disc, then main.dol and them to ARM code */
+    if (!xl_module_load() && (!xl_boot_rels(fst_addr) || !xl_boot_translate(dol_off))) return 0;
 #endif
 
     gc_disc_read(0, gk_mem, 0x20);                 /* disc ID at 0x80000000 */
