@@ -394,13 +394,13 @@ int xl_boot_translate(uint32_t dol_off) {
     if (getenv("XL_FLATW")) x.flat_weights = 1;
     if (getenv("XL_NOFORMS")) x.no_forms = 1;
     if (getenv("XL_NOPIPE")) x.no_pipe_inline = 1;
-    {   /* device time profile, on unless R3V_PROFILE=0 (about 3% slower) */
+    {   /* device time profile, only with R3V_PROFILE=1 (a few % slower) */
         const char *pe = getenv("R3V_PROFILE");
         extern uint32_t *gc_prof_counts; extern int gc_prof_n;
-        if (!(pe && atoi(pe) == 0)) {
+        if (pe && atoi(pe) != 0) {
             x.profile_marks = 1;
             gc_prof_n = S.ana.nfuncs;
-            gc_prof_counts = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+            gc_prof_counts = (uint32_t *)calloc((size_t)S.ana.nfuncs + 16, 4);
         }
     }
     if (getenv("XL_NOPLAIN")) s_no_plain = 1;

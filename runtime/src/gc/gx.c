@@ -1311,6 +1311,7 @@ void gx_perf_report(void) {
         du_last = gc_disc_us; db_last = gc_disc_bytes; dr_last = gc_disc_reads;
         gc_hot_report();
         { void gc_prof_report(void); gc_prof_report(); }
+        host_sched_report();
     }
 #ifdef R3V_HAVE_GL
     extern uint64_t gx_vwork_us;

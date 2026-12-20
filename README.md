@@ -160,8 +160,11 @@ The self-translating VPK runs the translated code from a VM block. Measured on a
 it runs code as fast as the eboot's own text and as an ordinary executable block from
 the [kubridge](https://github.com/bythos14/kubridge) plugin; `R3V_CODEMEM=kubridge`
 uses the latter anyway, `R3V_MEMBENCH=1` logs the start-up memory timings again.
-The log has a time profile of the game's functions (`perf:   time profile`, from a
-1 kHz sample of the running function; about 3% slower, `R3V_PROFILE=0` turns it off).
+`R3V_PROFILE=1` adds a time profile of the game's functions to the log (`perf:   time
+profile`, from a 1 kHz sample of the running function, with the runtime's own work in
+categories; a few % slower). The log always has the game thread's CPU performance
+counters (`perf:   cpu counters`: cycles, instructions, cache and TLB misses, branch
+mispredictions, stalls; a new group of events every 5 seconds; `R3V_PMU=0` turns them off).
 
 Desktop: `R3V_GL=0` forces the software renderer. Vertices are transformed on the CPU
 (`gx_fast.inc`, shared with `R3V_WORKERS` helper threads); `R3V_GL_XF=1` does it in

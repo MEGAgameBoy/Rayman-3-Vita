@@ -135,3 +135,6 @@ void host_exec_copy(void *dst, const void *src, size_t size) {
 }
 
 void host_membench(void) { }
+void host_pmu_tick(uint64_t now_us) { (void)now_us; }
+void host_game_thread_setup(void) { }
+void host_sched_report(void) { }

@@ -210,6 +210,57 @@ void host_sleep_us(uint32_t us) { sceKernelDelayThread(us); }
 int host_should_quit(void) { return 0; }
 
 struct host_thread { SceUID id; void (*fn)(void *); void *arg; };
+
+/* Threads in the log (host_sched_report): how much each really ran, how often
+ * it was preempted and moved between cores (the kernel's own counts) */
+#define NREG 12
+static struct { SceUID id; char name[20]; uint64_t clocks; uint32_t pre, ipre, moves; } s_reg[NREG];
+static int s_nreg;
+static uint64_t s_reg_t0;
+static void reg_thread(SceUID id, const char *name) {
+    if (s_nreg >= NREG || id < 0) return;
+    s_reg[s_nreg].id = id;
+    snprintf(s_reg[s_nreg].name, sizeof s_reg[s_nreg].name, "%s", name);
+    SceKernelThreadInfo info; memset(&info, 0, sizeof info); info.size = sizeof info;
+    if (sceKernelGetThreadInfo(id, &info) >= 0) {
+        s_reg[s_nreg].clocks = info.runClocks; s_reg[s_nreg].pre = info.threadPreemptCount;
+        s_reg[s_nreg].ipre = info.intrPreemptCount; s_reg[s_nreg].moves = (uint32_t)info.changeCpuCount;
+    }
+    s_nreg++;
+}
+void host_game_thread_setup(void) {
+    SceUID me = sceKernelGetThreadId();
+    int m = sceKernelGetThreadCpuAffinityMask(me);
+    const char *e = getenv("R3V_PIN_GAME");
+    if (!e || atoi(e) != 0) {
+        /* all the game's threads on core 0: the main one too, away from the
+         * GX thread (core 1) and the sound and vertex threads (core 2) */
+        int r = sceKernelChangeThreadCpuAffinityMask(me, SCE_KERNEL_CPU_MASK_USER_0);
+        host_log("game thread: on core 0 (allowed cores before: %x%s)", (unsigned)m, r < 0 ? ", change refused" : "");
+    } else host_log("game thread: allowed cores %x (not pinned)", (unsigned)m);
+    reg_thread(me, "game");
+    s_reg_t0 = sceKernelGetProcessTimeWide();
+}
+void host_sched_report(void) {
+    uint64_t now = sceKernelGetProcessTimeWide();
+    double dt = (double)(now - s_reg_t0);
+    if (!s_nreg || dt < 100000) return;
+    char line[600];
+    int o = snprintf(line, sizeof line, "perf:   threads:");
+    for (int k = 0; k < s_nreg && o < 520; k++) {
+        SceKernelThreadInfo info; memset(&info, 0, sizeof info); info.size = sizeof info;
+        if (sceKernelGetThreadInfo(s_reg[k].id, &info) < 0) continue;
+        uint64_t c = info.runClocks;
+        uint32_t pre = info.threadPreemptCount, ipre = info.intrPreemptCount, mv = (uint32_t)info.changeCpuCount;
+        if (c != s_reg[k].clocks)
+            o += snprintf(line + o, sizeof line - (size_t)o, "%s %s ran %.0f%% (core %d), preempted %.0f/s (+%.0f/s by interrupts), moved %.0f/s",
+                          k ? ";" : "", s_reg[k].name, 100.0 * (double)(c - s_reg[k].clocks) / dt, (int)info.lastExecutedCpuId,
+                          (pre - s_reg[k].pre) * 1e6 / dt, (ipre - s_reg[k].ipre) * 1e6 / dt, (mv - s_reg[k].moves) * 1e6 / dt);
+        s_reg[k].clocks = c; s_reg[k].pre = pre; s_reg[k].ipre = ipre; s_reg[k].moves = mv;
+    }
+    host_log("%s", line);
+    s_reg_t0 = now;
+}
 struct host_sema { SceUID id; };
 
 static int thread_entry(SceSize args, void *argp) {
@@ -225,6 +276,7 @@ host_thread *host_thread_create(void (*fn)(void *), void *arg, uint32_t stack_si
     /* guest threads run one at a time, all on core 0; cores 1 and 2 are for helpers (vertex workers) */
     t->id = sceKernelCreateThread("r3v_guest", thread_entry, 0x10000100, stack_size < 0x80000 ? 0x80000 : stack_size, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
     if (t->id < 0) host_fatal("sceKernelCreateThread failed: %08x", t->id);
+    {   static int n; char nm[20]; snprintf(nm, sizeof nm, "guest%d", ++n); if (n <= 4) reg_thread(t->id, nm); }
     sceKernelStartThread(t->id, sizeof t, &t);
     return t;
 }
@@ -236,6 +288,7 @@ static host_thread *helper_create(void (*fn)(void *), void *arg, uint32_t stack_
     t->id = sceKernelCreateThread("r3v_helper", thread_entry, prio, stack_size < 0x80000 ? 0x80000 : stack_size, 0,
                                   SCE_KERNEL_CPU_MASK_USER_0 << core, NULL);
     if (t->id < 0) host_fatal("sceKernelCreateThread failed: %08x", t->id);
+    {   char nm[20]; snprintf(nm, sizeof nm, "core%d helper", core); reg_thread(t->id, nm); }
     sceKernelStartThread(t->id, sizeof t, &t);
     return t;
 }
@@ -285,7 +338,8 @@ static int timer_entry(SceSize args, void *argp) {
 void host_timer_start(void (*fn)(void *), void *arg, uint32_t period_us) {
     timer_args *a = malloc(sizeof *a);
     a->fn = fn; a->arg = arg; a->period = period_us;
-    SceUID id = sceKernelCreateThread("r3v_timer", timer_entry, 0x10000100 - 8, 0x4000, 0, 0, NULL);
+    /* on core 1 (the GX thread's), so that its 1 kHz wake-ups never interrupt the game thread on core 0 */
+    SceUID id = sceKernelCreateThread("r3v_timer", timer_entry, 0x10000100 - 8, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
     sceKernelStartThread(id, sizeof a, &a);
 }
 
@@ -532,8 +586,14 @@ static const char k_config_template[] =
     "# Start-up memory timings in the log (about 2 seconds)\n"
     "#R3V_MEMBENCH=1\n"
     "\n"
-    "# Time profile of the game's functions in the log (costs about 3%); 0 = off\n"
-    "#R3V_PROFILE=0\n"
+    "# Time profile of the game's functions in the log (costs a few %); 1 = on\n"
+    "#R3V_PROFILE=1\n"
+    "\n"
+    "# CPU performance counters of the game thread in the log; 0 = off\n"
+    "#R3V_PMU=0\n"
+    "\n"
+    "# The game's main thread on core 0 with the other game threads; 0 = not pinned\n"
+    "#R3V_PIN_GAME=0\n"
     "\n"
     "# Sound (AX audio emulation); 0 = silent\n"
     "#R3V_AX=0\n"

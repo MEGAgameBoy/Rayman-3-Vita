@@ -1313,3 +1313,52 @@ Changes:
 Under qemu (game thread CPU time, level 1 frames 3100-3450, GX on its own thread): 29.3 s
 (round seventeen's code) -> 25.8 s. With the GX work on the game thread
 (`R3V_GX_THREAD=0`, frames 3100-3400): GCC build 26.5 s, translator 24.8 s.
+
+## Round twenty: measuring the Vita instead of the model (device log 0e77e40a)
+
+The time profile came back flat. In level 1 (45-60K vertices a frame, 13 fps, game
+thread 92% busy) the most used function took 5% of the time and the top 14 together
+about 25%; under the qemu instruction model the top 14 take 38%. The floating-point
+functions at the top of the model (vertex and matrix work) cost the Vita relatively
+less than their instruction counts; the time goes to the many functions below them.
+The interrupt-check loop sampler had put a GX state function at 11-15%; the time
+profile has it under 0.8% (the sampler only sees loop back-edges).
+
+The device logs over the last rounds, level 1 at 45-60K vertices:
+
+| build | fps | game thread |
+|---|---|---|
+| PC-built VPK (GCC, December 13) | 22.2 | 94% |
+| translator, round 17 (3652276) | 13.2 | 93% |
+| translator, round 18 (7f9c680) | 14.3 | 93% |
+| translator, round 19 (d0f6f3d) | 13.1 | 92% |
+
+Rounds 17-19 cut the translated code's instructions by roughly a fifth under the model,
+and the Vita did not get faster. The intro film's decoder runs at the same speed in
+both builds (about 20 ms a frame); in the level the translated build needs about 72 ms
+a frame against 45 ms. So instruction counts, which is what the qemu model measures, are
+not what limits the Vita, and the per-frame code footprint does not explain it either:
+translated level 1 touches about 800 KB of code lines a frame, and an estimate of the
+GCC build's (from its line tables, joined with the same profile) is no smaller.
+
+This build measures instead of guessing:
+- The game thread's Cortex-A9 performance counters, through the system's ScePerf
+  library (`perf:   cpu counters N`): cycles, instructions, I- and D-cache misses,
+  TLB misses, mispredicted branches, the stall counts, pipeline use and coherent
+  linefills from other cores, six events at a time, a new group every 5 seconds.
+  `R3V_PMU=0` turns them off; the log says so if the library is not available.
+- Each thread's real run time, preemptions and moves between cores from the kernel
+  (`perf:   threads`). The game's busy share in the log counts time the game thread
+  was ready but not running.
+- The time profile is now opt-in (`R3V_PROFILE=1`) and charges the runtime's own work
+  on the game thread to categories (interrupt checks, pipe flushes, hardware
+  registers, indirect call lookups) instead of the translated function that called.
+
+Changes that should only help:
+- The game's main thread ran unpinned (its default CPU mask), while every other guest
+  thread is on core 0. It is now pinned to core 0, away from the GX thread (core 1) and
+  the sound and vertex threads (core 2); `R3V_PIN_GAME=0` restores the old behaviour.
+- The 1 kHz timer thread had no CPU mask either; it is now on core 1, so its wake-ups
+  do not preempt the game thread.
+- No profile marks in the translated code by default (2 instructions after every
+  call).

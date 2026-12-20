@@ -62,6 +62,13 @@ void    *host_exec_alloc(size_t size);
 void     host_exec_copy(void *dst, const void *src, size_t size);
 /* start-up timings of guest RAM for the log (Vita; elsewhere nothing) */
 void     host_membench(void);
+/* CPU performance counters of the calling (game) thread, logged every few
+ * seconds (Vita; elsewhere nothing) */
+void     host_pmu_tick(uint64_t now_us);
+/* the game's main thread, before it runs the game: pinned to its core (Vita) */
+void     host_game_thread_setup(void);
+/* per-thread run time, preemptions and core moves, for the log (Vita) */
+void     host_sched_report(void);
 
 /* Game data: the user's own disc image (ISO/GCM). */
 const char *host_disc_path(void);

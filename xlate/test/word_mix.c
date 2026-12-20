@@ -157,10 +157,12 @@ int main(int argc, char **argv) {
                    .fn_slow_r8 = 0x8100000Du, .fn_slow_r16 = 0x8100000Fu, .fn_slow_r32 = 0x81000011u,
                    .fn_slow_w8 = 0x81000013u, .fn_slow_w16 = 0x81000015u, .fn_slow_w32 = 0x81000017u };
     for (int h = 0; h < XH_COUNT; h++) env.helper[h] = 0x81100001u + 2u * (uint32_t)h;
+    if (getenv("XT_PIPE")) { env.gp_ptrs = 0x81200000u; env.fn_fifo_flush = 0x81200011u; }
     xl_ctx x = { .env = &env, .guest_ptr = gp, .resolve = resolve, .callsum = callsum, .jumptable = jumptable, .on_insn = on_insn };
     const char *opt = argc > 6 ? argv[6] : "";
     x.no_fpr_cache = strstr(opt, "nofpr") != NULL;
     x.flat_weights = strstr(opt, "flat") != NULL;
+    x.profile_marks = getenv("XT_MARKS") != NULL;
     double tot[K_N] = { 0 }, pro[K_N] = { 0 };
     if (getenv("XT_BYOP")) { s_byop = calloc(1024, sizeof *s_byop); s_bicop = calloc(1024, sizeof *s_bicop); }
     struct fstat *fs = calloc((size_t)ana.nfuncs, sizeof *fs);
@@ -172,17 +174,28 @@ int main(int argc, char **argv) {
             if (f->start >= lo && f->start < hi) unchecked = 1;
             u = *e ? e + 1 : e;
         }
-        xl_func xf = { f->start, f->end, unchecked, f->addrs, f->naddrs };
+        xl_func xf = { f->start, f->end, unchecked, f->addrs, f->naddrs, k };
         s_npos = 0; x.n = 0;
         size_t c0 = x.cold_words;
         if (xl_translate(&x, &xf) < 0) continue;
         size_t end = x.n - (x.cold_words - c0);
         if (getenv("XT_SIZES")) { static FILE *sf; if (!sf) sf = fopen(getenv("XT_SIZES"), "w"); fprintf(sf, "%08x %zu %zu\n", f->start, x.n, end); }
         uint32_t entries = hget(f->start);
+        if (getenv("XT_DUMP") && strtoul(getenv("XT_DUMP"), 0, 16) == f->start) {
+            FILE *o = fopen("/tmp/xt/dump.bin", "wb"); fwrite(x.code, 4, x.n, o); fclose(o);
+            o = fopen("/tmp/xt/dump.map", "w");
+            for (int j = 0; j < s_npos; j++) fprintf(o, "%08x %zx %u\n", s_g[j], s_pos[j] * 4, hget(s_g[j]));
+            fprintf(o, "end %zx entries %u\n", end * 4, entries); fclose(o);
+        }
         fs[k].f = f->start;
         /* prologue: after the C entry up to the first instruction; the last
          * instruction's range also holds the epilogue (weighted by its runs) */
         for (size_t q = XL_CENTRY_WORDS; q < (s_npos ? s_pos[0] : end); q++) { int c = classify(x.code[q]); pro[c] += entries; fs[k].w[c] += entries; }
+        if (getenv("XT_LINES")) {             /* executed ARM words: function, word offset, runs (hot part only) */
+            static FILE *lf; if (!lf) lf = fopen(getenv("XT_LINES"), "w");
+            fprintf(lf, "F %08x %zu %zu %u\n", f->start, x.n, end, entries);
+            for (int j = 0; j < s_npos; j++) { uint32_t runs = hget(s_g[j]); if (runs) fprintf(lf, "%zu %zu %u\n", s_pos[j], j + 1 < s_npos ? s_pos[j + 1] : end, runs); }
+        }
         for (int j = 0; j < s_npos; j++) {
             uint32_t runs = hget(s_g[j]);
             if (!runs) continue;

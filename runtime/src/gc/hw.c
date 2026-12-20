@@ -128,6 +128,15 @@ static uint16_t s_cp[0x40];
  * store here. Chunks go out when the buffer fills and at every point where the
  * game could look at the result: CP/PE reads, FIFO register changes, VI ticks,
  * thread switches and idle waits. */
+/* time profile categories for runtime work on the game thread (see
+ * gc_prof_report): the mark is switched while the runtime works and put back
+ * after, so the time is not charged to the translated function that called */
+extern uint32_t *gc_prof_counts; extern int gc_prof_n;
+enum { PROF_IRQ, PROF_PIPE, PROF_HW, PROF_ICALL, PROF_NCAT };
+#define PROF_IN(k) uint32_t prof_saved_ = 0; \
+    if (gc_prof_counts) { prof_saved_ = ((volatile uint32_t *)gk_mem)[-10]; ((volatile uint32_t *)gk_mem)[-10] = (uint32_t)gc_prof_n + (k); }
+#define PROF_OUT() do { if (gc_prof_counts) ((volatile uint32_t *)gk_mem)[-10] = prof_saved_; } while (0)
+
 static uint32_t s_fifo_detached;
 #define GP_CAP 16384
 static uint8_t s_gp[GP_CAP + 16];
@@ -137,7 +146,14 @@ static uint8_t s_gp[GP_CAP + 16];
 gk_gp_ptrs gk_gp = { s_gp, s_gp + GP_CAP };
 uint32_t gk_gp_writes;                          /* stats: bytes through the pipe */
 
+static void fifo_flush(void);
 void gc_fifo_flush(void) {
+    if (gk_gp_wp == s_gp) return;
+    PROF_IN(PROF_PIPE);
+    fifo_flush();
+    PROF_OUT();
+}
+static void fifo_flush(void) {
     uint32_t n = (uint32_t)(gk_gp_wp - s_gp);
     if (!n) return;
     gk_gp_wp = s_gp;
@@ -1440,7 +1456,11 @@ static void trace(const char *dir, uint32_t ea, uint32_t v, int size) {
 }
 
 uint32_t gk_lc_access, gk_lc_dma_bytes;     /* stats */
-static uint32_t mmio_read(uint32_t ea, int size) {
+static uint32_t mmio_read_(uint32_t ea, int size);
+static uint32_t mmio_read(uint32_t ea, int size) { PROF_IN(PROF_HW); uint32_t v = mmio_read_(ea, size); PROF_OUT(); return v; }
+static void mmio_write_(uint32_t ea, uint32_t v, int size);
+static void mmio_write(uint32_t ea, uint32_t v, int size) { PROF_IN(PROF_HW); mmio_write_(ea, v, size); PROF_OUT(); }
+static uint32_t mmio_read_(uint32_t ea, int size) {
     uint32_t p = ea & 0x3FFFFFFFu;
     if ((ea >> 28) == 0xE && (ea & 0x0FFFFFFF) < sizeof s_lc) {
         gk_lc_access++;
@@ -1471,7 +1491,7 @@ static uint32_t mmio_read(uint32_t ea, int size) {
     return 0;
 }
 
-static void mmio_write(uint32_t ea, uint32_t v, int size) {
+static void mmio_write_(uint32_t ea, uint32_t v, int size) {
     uint32_t p = ea & 0x3FFFFFFFu;
     if ((ea >> 28) == 0xE && (ea & 0x0FFFFFFF) < sizeof s_lc) {
         uint32_t o = ea & 0x3FFF;
@@ -1597,6 +1617,7 @@ void gc_tick(void) {
     gc_fifo_flush();
     gc_vi_tick(now);
     gc_dsp_tick(now);
+    host_pmu_tick(now);
 }
 
 /* Called at loop back-edges when gk_irq_flag is set. */
@@ -1643,13 +1664,19 @@ void gc_hot_report(void) {
 }
 uint32_t gc_irq_by_cause[16];
 extern uint32_t gx_frame_count;
+static void irq_(CPU *restrict c);
 __attribute__((noinline)) void gk_irq(CPU *restrict c) {
-    gk_irq_n++;
-    gk_irq_flag = 0;
+    PROF_IN(PROF_IRQ);
     if (s_hot_tick) {                       /* time-driven: only the timer's own ticks are sampled */
         s_hot_tick = 0;
         if (!s_in_idle) { extern int gc_irq_depth(void); hot_sample((uintptr_t)__builtin_return_address(0)); s_hot_irq += gc_irq_depth() > 0; }
     }
+    irq_(c);
+    PROF_OUT();
+}
+static void irq_(CPU *restrict c) {
+    gk_irq_n++;
+    gk_irq_flag = 0;
     {   static int slow = -1;                  /* R3V_GAME_LOAD=us: busy time added per millisecond of game code (timing tests) */
         static uint32_t from, until; extern uint32_t gx_frame_count;
         if (slow < 0) { slow = getenv("R3V_GAME_LOAD") ? atoi(getenv("R3V_GAME_LOAD")) : 0; from = getenv("R3V_GAME_LOAD_FROM") ? (uint32_t)atoi(getenv("R3V_GAME_LOAD_FROM")) : 0;
@@ -1695,7 +1722,7 @@ void gc_prof_report(void) {
     int top[14], nt = 0;
     for (int k = 0; k < 14; k++) {
         int best = -1;
-        for (int i = 0; i < gc_prof_n; i++) {
+        for (int i = 0; i < gc_prof_n + PROF_NCAT; i++) {
             if (!gc_prof_counts[i]) continue;
             int used = 0; for (int j = 0; j < nt; j++) if (top[j] == i) used = 1;
             if (!used && (best < 0 || gc_prof_counts[i] > gc_prof_counts[best])) best = i;
@@ -1705,18 +1732,27 @@ void gc_prof_report(void) {
     }
     char line[480];
     int o = snprintf(line, sizeof line, "perf:   time profile (%u samples, idle %u%%):", (unsigned)s_prof_total, (unsigned)(100u * s_prof_idle / s_prof_total));
-    for (int j = 0; j < nt && o < 440; j++)
-        o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %.1f%%", (unsigned)(xl_func_start ? xl_func_start(top[j]) : 0),
-                      100.0 * gc_prof_counts[top[j]] / s_prof_total);
+    static const char *cat[PROF_NCAT] = { "[interrupt checks]", "[pipe flushes]", "[hardware registers]", "[indirect call lookups]" };
+    for (int j = 0; j < nt && o < 440; j++) {
+        if (top[j] >= gc_prof_n) o += snprintf(line + o, sizeof line - (size_t)o, " %s %.1f%%", cat[top[j] - gc_prof_n], 100.0 * gc_prof_counts[top[j]] / s_prof_total);
+        else o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %.1f%%", (unsigned)(xl_func_start ? xl_func_start(top[j]) : 0),
+                           100.0 * gc_prof_counts[top[j]] / s_prof_total);
+    }
     host_log("%s", line);
-    memset(gc_prof_counts, 0, sizeof *gc_prof_counts * (size_t)gc_prof_n);
+    {   /* the runtime's share as a whole */
+        uint32_t rt = 0; for (int k = 0; k < PROF_NCAT; k++) rt += gc_prof_counts[gc_prof_n + k];
+        o = snprintf(line, sizeof line, "perf:   runtime work on the game thread: %.1f%% of samples (", 100.0 * rt / s_prof_total);
+        for (int k = 0; k < PROF_NCAT; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%s%s %.1f%%", k ? ", " : "", cat[k], 100.0 * gc_prof_counts[gc_prof_n + k] / s_prof_total);
+        host_log("%s)", line);
+    }
+    memset(gc_prof_counts, 0, sizeof *gc_prof_counts * (size_t)(gc_prof_n + PROF_NCAT));
     s_prof_total = s_prof_idle = 0;
 }
 void gc_timer_cb(void *arg) {
     (void)arg;
     if (gc_prof_counts && gk_mem) {
         if (s_in_idle) s_prof_idle++;
-        else { uint32_t id = ((volatile uint32_t *)gk_mem)[-10]; if (id < (uint32_t)gc_prof_n) gc_prof_counts[id]++; }
+        else { uint32_t id = ((volatile uint32_t *)gk_mem)[-10]; if (id < (uint32_t)gc_prof_n + PROF_NCAT) gc_prof_counts[id]++; }
         s_prof_total++;
     }
     s_hot_tick = 1; gk_irq_flag = 1;

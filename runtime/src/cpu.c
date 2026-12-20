@@ -52,8 +52,10 @@ gk_func gk_lookup(uint32_t addr) {
 void gk_unresolved(CPU* restrict c, uint32_t addr, const char *what);
 
 uint32_t gk_icalls;                     /* stats: indirect calls */
+extern uint32_t *gc_prof_counts; extern int gc_prof_n;
 void gk_call(CPU* restrict c, uint32_t addr) {
     gk_icalls++;
+    if (gc_prof_counts) ((volatile uint32_t *)gk_mem)[-10] = (uint32_t)gc_prof_n + 3;   /* time profile: the lookup */
     gk_func fn = gk_lookup(addr);
     if (GK_LIKELY(fn != NULL)) { fn(c); return; }
     gk_unresolved(c, addr, "call");

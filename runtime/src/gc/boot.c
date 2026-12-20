@@ -263,6 +263,7 @@ void gc_run(void) {
     CPU *c = gc_main_cpu();
     gk_func entry = gk_lookup(gk_image_entry);
     if (!entry) host_fatal("no recompiled function at the entry point");
+    host_game_thread_setup();
     entry(c);
     host_log("guest main returned");
 }
