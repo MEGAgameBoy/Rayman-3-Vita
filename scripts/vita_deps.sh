@@ -20,6 +20,14 @@ if [ ! -f "$VITASDK/arm-vita-eabi/lib/libmathneon.a" ] || [ ! -f "$VITASDK/arm-v
   [ -d "$VDPM" ] || git clone --depth 1 https://github.com/vitasdk/vdpm "$VDPM"
   (cd "$VDPM" && ./vdpm SceShaccCgExt libmathneon taihen)
 fi
+# kubridge's stubs (optional: with the plugin loaded on the Vita, the
+# translated code can run from an ordinary RX block); the build goes on
+# without them
+if [ ! -f "$VITASDK/arm-vita-eabi/lib/libkubridge_stub_weak.a" ]; then
+  echo "== installing kubridge's stubs (once)"
+  [ -d "$VDPM" ] || git clone --depth 1 https://github.com/vitasdk/vdpm "$VDPM"
+  (cd "$VDPM" && ./vdpm kubridge) || echo "kubridge stubs not installed: building without them"
+fi
 # vitaShaRK and vitaGL are built from source, at the versions and with the
 # options this port is tested with (the packaged vitaGL can be older)
 build_lib() {   # name, repository, commit, make options

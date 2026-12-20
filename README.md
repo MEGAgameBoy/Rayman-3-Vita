@@ -156,6 +156,13 @@ once.
 Settings can go in `ux0:data/r3vita/config.txt`, one `NAME=value` per line (the same
 names as the desktop environment variables below, e.g. `R3V_GX_THREAD=0`).
 
+The self-translating VPK runs the translated code from a VM block. If the
+[kubridge](https://github.com/bythos14/kubridge) kernel plugin is installed (Android
+ports use it: `*KERNEL` then `ur0:tai/kubridge.skprx` in `ur0:tai/config.txt`), it also
+tries an ordinary executable block and keeps whichever runs code faster; the log says
+which (`executable memory: ...` and the `membench:` lines). `R3V_CODEMEM=vm` or
+`R3V_CODEMEM=kubridge` forces one; `R3V_MEMBENCH=0` skips the start-up timings.
+
 Desktop: `R3V_GL=0` forces the software renderer. Vertices are transformed on the CPU
 (`gx_fast.inc`, shared with `R3V_WORKERS` helper threads); `R3V_GL_XF=1` does it in
 vertex shaders instead. `R3V_GX_THREAD=0` keeps the GPU command processing on the game's

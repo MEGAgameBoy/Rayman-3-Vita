@@ -26,8 +26,7 @@
 #define MEMSZ (0x02000000u + 64)
 
 /* ---- runtime symbols the generated code uses */
-uint8_t *gk_mem;
-volatile uint32_t gk_irq_flag = 1;
+uint8_t *gk_mem;                          /* gk_irq_flag is the word below it: always set here */
 uint8_t *gk_gp_wp, *gk_gp_lim;
 
 static sigjmp_buf s_jb;
@@ -62,8 +61,9 @@ void gc_fifo_flush(void) { s_cur->flushes++; gk_gp_wp = s_cur->pipe; }
  * what it says may change (W), so code that keeps the other registers in
  * host registers across the call sees the same as code that does not */
 static int stub_masks(uint32_t target, uint32_t *uc, uint32_t *w);
+static int stub_lr_free(uint32_t target);
 void xt_stub(CPU *c, uint32_t target) {
-    wl(0, target, c->lr);
+    wl(0, target, stub_lr_free(target) ? 0 : c->lr);      /* (a bl to an LR-free callee leaves LR alone) */
     uint32_t uc = ~0u, w = ~0u;
     stub_masks(target, &uc, &w);
     uint32_t r3 = uc >> 3 & 1 ? c->r[3] : 0, r4 = uc >> 4 & 1 ? c->r[4] : 0;
@@ -151,6 +151,10 @@ static int callsum(void *user, uint32_t target, xl_callsum *out) {
     if (!f) return 0;
     xt_callsum_of(&s_summ[f - s_ana.funcs], out);
     return 1;
+}
+static int stub_lr_free(uint32_t target) {
+    const xa_func *f = s_summ ? xa_find(&s_ana, target) : NULL;
+    return f && f->start == target && !s_summ[f - s_ana.funcs].lr && !getenv("XT_KEEPLR");
 }
 static int stub_masks(uint32_t target, uint32_t *uc, uint32_t *w) {
     const xa_func *f = s_summ ? xa_find(&s_ana, target) : NULL;
@@ -366,7 +370,8 @@ int main(int argc, char **argv) {
     if (getenv("XT_SHARD")) sscanf(getenv("XT_SHARD"), "%d/%d", &shard_i, &shard_n);
     int verbose = argc > 4;
     s_img = calloc(1, MEMSZ);
-    uint8_t *ma = calloc(1, MEMSZ), *mb = calloc(1, MEMSZ);
+    uint8_t *ma = (uint8_t *)calloc(1, 64 + MEMSZ) + 64, *mb = (uint8_t *)calloc(1, 64 + MEMSZ) + 64;
+    ((uint32_t *)ma)[-1] = 1; ((uint32_t *)mb)[-1] = 1;          /* gk_irq_flag: interrupt checks always fire */
     /* XT_SNAP=1: keep each state's starting memory to save failing cases;
      * XT_REPLAY=file: run one saved case (with only-addr) */
     int snap = getenv("XT_SNAP") != NULL;
@@ -378,7 +383,7 @@ int main(int argc, char **argv) {
     memcpy(ma, s_img, MEMSZ); memcpy(mb, s_img, MEMSZ);
 
     xl_env env = {
-        .gk_mem_ptr = (uint32_t)&gk_mem, .irq_flag_ptr = (uint32_t)&gk_irq_flag,
+        .gk_mem_ptr = (uint32_t)&gk_mem, 
         .fn_irq = (uint32_t)gk_irq, .fn_idle = (uint32_t)gk_idle,
         .fn_call = (uint32_t)gk_call, .fn_jump = (uint32_t)gk_jump,
         .helper = {
@@ -408,6 +413,9 @@ int main(int argc, char **argv) {
     x.no_flag_fusion = getenv("XT_NOFLAGS") != NULL;
     x.no_fpr_cache = getenv("XT_NOFPR") != NULL;
     x.no_direct = getenv("XT_NODIRECT") != NULL;
+    x.no_loop_collapse = getenv("XT_NOCOLLAPSE") != NULL;
+    x.no_jt_index = getenv("XT_NOJTINDEX") != NULL;
+    x.flat_weights = getenv("XT_FLATW") != NULL;
     uint8_t crmask[8] = { 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0 };
     if (x.no_cr_elim) memset(crmask, 0xFF, 8);
     uint32_t *exec = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

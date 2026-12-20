@@ -471,8 +471,11 @@ void gk_dcbi(CPU* restrict c, uint32_t ea);
 void gk_lswi(CPU* restrict c, int rd, uint32_t ea, uint32_t nb);
 void gk_stswi(CPU* restrict c, int rs, uint32_t ea, uint32_t nb);
 
-/* Polled at loop back-edges; set asynchronously by the runtime's timer. */
-extern volatile uint32_t gk_irq_flag;
+/* Polled at loop back-edges; set asynchronously by the runtime's timer and
+ * threads. It is the word just below guest RAM (gc_mem_init leaves a cache
+ * line there for it alone), so translated code reads it relative to the RAM
+ * base register, and no other thread's data shares its cache line. */
+#define gk_irq_flag (((volatile uint32_t *)gk_mem)[-1])
 /* Emitted at call sites of the OS context-save routine (config [hle] savepoints).
  * Evaluates to 0 on the normal path and to non-zero when the saved context is
  * resumed later (the runtime longjmps back here). */

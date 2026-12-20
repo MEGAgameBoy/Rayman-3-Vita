@@ -198,6 +198,67 @@ static uint32_t even_bits(uint64_t x) {          /* bits 0, 2, 4, ... packed int
 }
 static void lanes_to(xs_regs *r, uint64_t l) { r->f0 |= even_bits(l); r->f1 |= even_bits(l >> 1); }
 
+/* Does the LR value read by the mflr at f->addrs[j0] into rN reach anything
+ * but stores into the stack frame (stw rN, d(r1))? Followed through the
+ * function's branches until rN is written; r0 also dies at calls and
+ * returns (no compiled code reads it there). */
+static int lr_escapes(const xs_sum_input *in, const xa_func *f, int j0, int rn) {
+    const xa_result *r = in->ana;
+    uint8_t *seen = calloc((size_t)f->naddrs + 1, 1);
+    int *stack = malloc(((size_t)f->naddrs + 1) * sizeof *stack), sp = 0, esc = 0;
+    #define PUSH(jj) do { int q_ = (jj); if (q_ >= 0 && !seen[q_]) { seen[q_] = 1; stack[sp++] = q_; } } while (0)
+    #define INDEX(a, out) do { int lo_ = 0, hi_ = f->naddrs - 1; (out) = -1; \
+        while (lo_ <= hi_) { int m_ = (lo_ + hi_) >> 1; if (f->addrs[m_] == (a)) { (out) = m_; break; } \
+            if (f->addrs[m_] < (a)) lo_ = m_ + 1; else hi_ = m_ - 1; } } while (0)
+    if (j0 + 1 < f->naddrs && f->addrs[j0 + 1] == f->addrs[j0] + 4) PUSH(j0 + 1); else esc = 1;
+    while (sp && !esc) {
+        int j = stack[--sp];
+        uint32_t a = f->addrs[j];
+        ppc_insn i;
+        const uint8_t *p = in->guest_ptr(a);
+        ppc_decode((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3], a, &i);
+        uint32_t rd, wr;
+        xl_insn_gprs(&i, &rd, &wr);
+        if (rd >> rn & 1) {
+            if (!(i.op == OP_stw && i.d == rn && i.a == 1 && rn != 1)) { esc = 1; break; }
+        }
+        if (wr >> rn & 1) continue;                    /* dead from here */
+        int falls = 1;
+        switch (i.op) {
+        case OP_b: case OP_bc: {
+            if (i.lk && i.target == a + 4 && (i.op == OP_b || ppc_bo_always(i.bo))) break;
+            if (i.lk) { if (rn != 0) esc = 1; else falls = 0; break; }
+            int tj; INDEX(i.target, tj);
+            if (tj >= 0) PUSH(tj); else if (rn != 0) esc = 1;
+            if (i.op == OP_b || ppc_bo_always(i.bo)) falls = 0;
+            break;
+        }
+        case OP_bclr:
+            if (rn != 0) { esc = 1; break; }
+            if (i.lk || ppc_bo_always(i.bo)) falls = 0;
+            break;
+        case OP_bcctr: {
+            if (i.lk) { if (rn != 0) esc = 1; else falls = 0; break; }
+            const xa_jt *jt = xa_jumptable(r, a);
+            if (jt) for (int q = 0; q < jt->n; q++) { int tj; INDEX(jt->targets[q], tj); if (tj >= 0) PUSH(tj); else if (rn != 0) esc = 1; }
+            else if (rn != 0) esc = 1;
+            if (ppc_bo_always(i.bo)) falls = 0;
+            break;
+        }
+        case OP_sc: case OP_rfi: case OP_illegal: case OP_tw: case OP_twi: esc = 1; break;
+        default: break;
+        }
+        if (falls && !esc) {
+            if (j + 1 < f->naddrs && f->addrs[j + 1] == a + 4) PUSH(j + 1);
+            else if (rn != 0) esc = 1;                    /* falls into the next function */
+        }
+    }
+    #undef PUSH
+    #undef INDEX
+    free(seen); free(stack);
+    return esc;
+}
+
 void xs_summaries(const xs_sum_input *in, xs_summary *out) {
     const xa_result *r = in->ana;
     int n = r->nfuncs;
@@ -339,6 +400,32 @@ void xs_summaries(const xs_sum_input *in, xs_summary *out) {
         int full = R_EQ(o->u, RS_ALL);             /* (codegen.py: U == ALLREG, CR included) */
         if (o->all || full || kind[k] == XS_CTX_SAVE || kind[k] == XS_CTX_LOAD || kind[k] == XS_HOOK) o->uc = o->u;
         else o->uc = R_OR(R_OR(R_OR(R_AND(o->u, R_NOT(RS_NONVOL)), o->w), R_AND(gu[k], o->u)), RS_ANCHORS);
+    }
+    /* LR: a function needs its caller's LR if it reads LR for anything but
+     * the prologue's save (mflr rN; stw rN, d(r1)), calls through LR before
+     * setting it, jumps through CTR to unknown code, is host code (other than
+     * the exact memory hooks), or jumps on to a function that needs it */
+    for (int k = 0; k < n; k++) {
+        const xa_func *f = &r->funcs[k];
+        int need = out[k].all && kind[k] != XS_EXACT, set = 0;
+        if (kind[k] != XS_PLAIN && kind[k] != XS_EXACT) need = 1;
+        for (int j = 0; j < f->naddrs && !need; j++) {
+            ppc_insn i;
+            const uint8_t *p = in->guest_ptr(f->addrs[j]);
+            ppc_decode((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3], f->addrs[j], &i);
+            if (i.op == OP_mtspr && i.spr == 8) set = 1;
+            else if (i.op == OP_mfspr && i.spr == 8) need = lr_escapes(in, f, j, i.d);
+            else if (i.op == OP_bclr && i.lk && !set) need = 1;
+            else if (i.op == OP_bcctr && !i.lk && !xa_jumptable(r, f->addrs[j])) need = 1;
+        }
+        out[k].lr = need;
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int k = 0; k < n; k++) {
+            if (out[k].lr) continue;
+            for (int t = 0; t < tails[k].n; t++) if (out[tails[k].v[t]].lr) { out[k].lr = 1; changed = 1; break; }
+        }
     }
     for (int k = 0; k < n; k++) { free(calls[k].v); free(tails[k].v); }
     free(calls); free(tails); free(sv); free(gu); free(kind);

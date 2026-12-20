@@ -310,37 +310,78 @@ const char *host_save_dir(void) { return DATA_DIR; }
  * the VM domain open and synced to the instruction cache afterwards (as JIT
  * emulators do on the Vita; the app is built UNSAFE for it). It is reserved
  * at start-up, before vitaGL takes its share of the memory: at boot time the
- * request failed (0x80024302, no free physical pages). */
-static SceUID s_exec_block = -1;
-static void *s_exec_base;
-static size_t s_exec_size;
+ * request failed (0x80024302, no free physical pages).
+ * With the kubridge kernel plugin loaded (the one Android ports use), an
+ * ordinary RX block is reserved as well, the start-up timings compare code
+ * run from each, and the faster one keeps the code (R3V_CODEMEM=vm or
+ * kubridge forces one); the other is freed before vitaGL starts. */
+#include "membench.h"
+static vita_codemem s_vm = { 0, -1, NULL, 0 }, s_ku = { 1, -1, NULL, 0 }, *s_code;
+#ifdef R3V_KUBRIDGE
+SceUID kuKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size, void *opt);
+int _vshKernelSearchModuleByName(const char *name, int *unk);
+#endif
 #ifdef R3V_XLATE
 static void exec_reserve(void) {
     static const unsigned mb[] = { 16, 14, 12, 10, 8, 6, 4 };
+    const char *want = getenv("R3V_CODEMEM");
     for (size_t k = 0; k < sizeof mb / sizeof mb[0]; k++) {
         SceUID b = sceKernelAllocMemBlockForVM("r3v_code", (SceSize)mb[k] << 20);
         if (b < 0) { host_log("executable memory: %u MB not available (%08x)", mb[k], (unsigned)b); continue; }
-        if (sceKernelGetMemBlockBase(b, &s_exec_base) < 0) { sceKernelFreeMemBlock(b); continue; }
-        s_exec_block = b;
-        s_exec_size = (size_t)mb[k] << 20;
+        void *base;
+        if (sceKernelGetMemBlockBase(b, &base) < 0) { sceKernelFreeMemBlock(b); continue; }
+        s_vm.block = b; s_vm.base = (uint8_t *)base; s_vm.size = (size_t)mb[k] << 20;
         host_log("executable memory: %u MB reserved for the translated code", mb[k]);
-        return;
+        break;
     }
+    s_code = s_vm.base ? &s_vm : NULL;
+#ifdef R3V_KUBRIDGE
+    int unk[2];
+    if (want && !strcmp(want, "vm")) host_log("executable memory: kubridge not used (R3V_CODEMEM=vm)");
+    else if (_vshKernelSearchModuleByName("kubridge", unk) < 0) host_log("executable memory: kubridge is not loaded");
+    else {
+        size_t size = s_vm.base ? s_vm.size : (size_t)16 << 20;
+        SceUID b = kuKernelAllocMemBlock("r3v_code_rx", 0x0C20D050 /* USER_RX */, (SceSize)size, NULL);
+        if (b < 0) {                         /* with an options block, as the Android ports pass one */
+            uint32_t opt[22];
+            memset(opt, 0, sizeof opt);
+            opt[0] = sizeof opt;
+            b = kuKernelAllocMemBlock("r3v_code_rx", 0x0C20D050, (SceSize)size, opt);
+        }
+        void *base = NULL;
+        if (b >= 0 && sceKernelGetMemBlockBase(b, &base) >= 0) {
+            s_ku.block = b; s_ku.base = (uint8_t *)base; s_ku.size = size;
+            host_log("executable memory: kubridge RX block of %u MB", (unsigned)(size >> 20));
+        } else {
+            if (b >= 0) sceKernelFreeMemBlock(b);
+            host_log("executable memory: kubridge block not available (%08x)", (unsigned)b);
+        }
+    }
+#endif
+    int ku = vita_membench_early(s_vm.base ? &s_vm : NULL, s_ku.base ? &s_ku : NULL);
+    if (s_ku.base && want && !strcmp(want, "kubridge")) ku = 1;
+    if (ku && s_ku.base) {
+        s_code = &s_ku;
+        if (s_vm.base) { sceKernelFreeMemBlock(s_vm.block); s_vm.base = NULL; s_vm.block = -1; }
+    } else if (s_ku.base) { sceKernelFreeMemBlock(s_ku.block); s_ku.base = NULL; s_ku.block = -1; }
+    if (s_code) host_log("executable memory: the code goes in the %s", s_code->kind ? "kubridge RX block" : "VM block");
 }
 #endif
 void *host_exec_alloc(size_t size) {
-    if (s_exec_block >= 0 && size <= s_exec_size) return s_exec_base;
+    if (s_code && size <= s_code->size) return s_code->base;
     SceKernelFreeMemorySizeInfo mi;
     mi.size = sizeof mi;
     sceKernelGetFreeMemorySize(&mi);
     host_log("executable memory: %u KB needed, %u KB reserved (free now: user %d MB)", (unsigned)(size >> 10),
-             (unsigned)(s_exec_block >= 0 ? s_exec_size >> 10 : 0), mi.size_user >> 20);
+             (unsigned)(s_code ? s_code->size >> 10 : 0), mi.size_user >> 20);
     return NULL;
 }
-void host_exec_write_begin(void) { sceKernelOpenVMDomain(); }
-void host_exec_write_end(void *addr, size_t size) {
-    sceKernelCloseVMDomain();
-    sceKernelSyncVMDomain(s_exec_block, addr, (SceSize)size);
+void host_exec_copy(void *dst, const void *src, size_t size) {
+    if (s_code) vita_code_write(s_code, dst, src, size);
+}
+void host_membench(void) {
+    extern uint8_t *gk_mem;
+    vita_membench_guest(gk_mem);
 }
 
 const char *host_disc_path(void) {
@@ -480,6 +521,14 @@ static const char k_config_template[] =
     "#R3V_GX_THREAD=0\n"
     "#R3V_WORKERS=0\n"
     "#R3V_FAST=0\n"
+    "\n"
+    "# Memory for the translated code: vm (a VM block) or kubridge (an ordinary\n"
+    "# executable block; needs the kubridge plugin). By default both are timed at\n"
+    "# start-up when kubridge is loaded and the faster one is kept\n"
+    "#R3V_CODEMEM=vm\n"
+    "\n"
+    "# Start-up memory timings in the log (about half a second); 0 = skip them\n"
+    "#R3V_MEMBENCH=0\n"
     "\n"
     "# Sound (AX audio emulation); 0 = silent\n"
     "#R3V_AX=0\n"

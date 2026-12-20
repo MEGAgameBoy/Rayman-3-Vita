@@ -1228,3 +1228,55 @@ Boot time had gone from 4.8 to 8.9 s on the device. Faster again:
 On x86 the boot work went from 3.4 to 2.5 billion instructions.
 Checks: summaries and analysis still match Python, the harness passes everything but
 two NaN-payload cases, and frames 0-1200 match the GCC build.
+
+## Round eighteen: where the device time goes (device log d4c68261)
+
+In a level the translated build ran at 10-17 fps; the GCC build of the generated C had
+run the same kind of scene at about 20-22 fps (log ca670548). Under qemu the two builds
+spend the same game-thread CPU time in level 1 (27.8 s and 29.3 s for frames
+3100-3450), and the translator's code is smaller (9.9 MB of ARM code against 12.9 MB of
+Thumb-2). So on the Vita the translated code runs slower per instruction. It runs from
+a VM block (`sceKernelAllocMemBlockForVM`), and the GCC code ran from the eboot's text.
+The game also runs about 1.6 MB of code every frame, spread over 3 MB of the 9.9 MB.
+
+Changes:
+- Code layout: `[layout] hot` in the game config (`tools/xl_hotlist.py`, from headless
+  profiles of the boot, the menus and level 1; addresses only) lists 3907 functions,
+  the most entered first. The translator places them first and together; the 300
+  hottest fit in 415 KB. `XL_NOLAYOUT=1` turns it off. `xl_locate` takes the list
+  (`XT_HOTFILE`) to lay the code out as the device does.
+- Start-up timings in the log (`platform/vita/membench.c`, `R3V_MEMBENCH=0` turns them
+  off): the memory block types (cacheability) of the eboot text, heap, stack, VM block
+  and guest RAM; the same chain of code run from the eboot and from the VM block at
+  footprints of 16 KB to 8 MB; and pointer-chasing data loads from the heap, the VM
+  block and guest RAM.
+- kubridge: when the kernel plugin is loaded (Android ports use it), an ordinary RX
+  block is reserved too, the same timings run in it, and the code goes where the 2 MB
+  footprint runs faster (`R3V_CODEMEM=vm` or `kubridge` forces one). The other block is
+  freed before vitaGL starts. Weak imports: the VPK runs without the plugin.
+- The interrupt flag is the word below guest RAM, alone in its cache line. The check
+  at loop back-edges is one load relative to r10 (3 instructions instead of 5), and no
+  other thread's data shares the line (it shared one with the DSP's mailbox state).
+- Cache maintenance loops (`dcbf`/`dcbi`/`dcbst`/`dcbt`/`icbi` + `addi` + `bdnz`,
+  DCFlushRange and friends) are finished at the `bdnz` in one step: about 5% of all
+  guest instructions in level 1 ran in two of them.
+- `bl` leaves LR alone when the callee only saves and restores it (call summary `lr`,
+  `summary.c`: an `mflr` whose value reaches only stores into the stack frame, through
+  the function's branches); `bl` to a translated function skips `mov r0, r11`.
+- Switch tables with 4 or more targets: one indexed load from an offset table in the
+  code instead of a chain of compares.
+- `add`/`subf` and the common `rlwinm` forms (`slwi`, `srwi`, `extrwi`, `rotlwi`, masks)
+  write the destination in one instruction; `stwu` with a cached base updates it in
+  place.
+- Register choice weighs uses by loop nesting.
+
+Static model, level 1: 2.77 -> 2.55 billion ARM instructions for 400 frames (the model
+still counts the collapsed loops round by round and the switch tables' data words, so
+the real drop is larger, about 12%). The harness passes all but the NaN-payload case
+and the cache loops (they now finish without reaching the interrupt checks the harness
+counts); frames 0-1200 match the GCC build except two frames of the intro film, whose
+picture depends on real time.
+
+The headless runner uses real time, so frames that depend on timing can differ between
+runs. The reference frames of round seventeen no longer reproduce with the same old
+binary; new reference: `fr_g9`.

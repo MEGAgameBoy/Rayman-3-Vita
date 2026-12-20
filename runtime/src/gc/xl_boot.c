@@ -213,6 +213,8 @@ static uint64_t spread(uint32_t v) {               /* bit n -> bit 2n */
     return x;
 }
 static uint64_t lanes_of(uint32_t f0, uint32_t f1) { return spread(f0) | spread(f1) << 1; }
+static int s_keep_lr;                       /* XL_KEEPLR (tests): every bl sets LR */
+static int s_no_plain;                      /* XL_NOPLAIN (tests): every call passes r0 = CPU */
 static int callsum(void *user, uint32_t target, xl_callsum *out) {
     (void)user;
     int k = func_index(target);
@@ -220,6 +222,8 @@ static int callsum(void *user, uint32_t target, xl_callsum *out) {
     const xs_summary *s = &S.summ[k];
     out->uc_g = s->uc.g; out->w_g = s->w.g;
     out->uc_l = lanes_of(s->uc.f0, s->uc.f1); out->w_l = lanes_of(s->w.f0, s->w.f1);
+    out->lr_free = !s->lr && !s_keep_lr;
+    out->plain = !hook_at(target) && !s_keep_lr && !s_no_plain;
     return 1;
 }
 /* what host code replaces a function, for the summaries (codegen.py's
@@ -248,12 +252,13 @@ static int jumptable(void *user, uint32_t bctr, const uint32_t **targets) {
 }
 static uint32_t s_code_base;
 /* host code address -> guest function, for the loop sampler (hw.c) */
-static uint32_t *s_fn_host, s_fn_end;      /* per function: its C entry; the end of the functions' code */
+static uint32_t *s_fn_host, s_fn_end;      /* the functions' C entries in code order; the end of their code */
+static int *s_fn_order;                     /* function index of each s_fn_host entry */
 uint32_t xl_guest_of_host(uintptr_t pc) {
     if (!s_fn_host || pc < s_fn_host[0] || pc >= s_fn_end) return 0;
     int lo = 0, hi = S.ana.nfuncs - 1;
     while (lo < hi) { int mid = (lo + hi + 1) / 2; if (s_fn_host[mid] <= pc) lo = mid; else hi = mid - 1; }
-    return S.ana.funcs[lo].start;
+    return S.ana.funcs[s_fn_order[lo]].start;
 }
 static uint32_t host_of(void *user, uint32_t target) {
     (void)user;
@@ -310,6 +315,7 @@ static void emit_word(xl_ctx *x, uint32_t w) {
 }
 
 int xl_boot_translate(uint32_t dol_off) {
+    host_membench();                          /* guest RAM timings for the log */
     uint64_t t0 = host_time_us();
     uint8_t hdr[0x100];
     if (!gc_disc_read(dol_off, hdr, sizeof hdr)) return 0;
@@ -348,7 +354,7 @@ int xl_boot_translate(uint32_t dol_off) {
     host_log("translator: %d functions, %d jump tables (%u ms)", S.ana.nfuncs, S.ana.njts, (unsigned)((t1 - t0) / 1000));
 
     xl_env env = {
-        .gk_mem_ptr = (uint32_t)&gk_mem, .irq_flag_ptr = (uint32_t)&gk_irq_flag,
+        .gk_mem_ptr = (uint32_t)&gk_mem, 
         .fn_irq = (uint32_t)gk_irq, .fn_idle = (uint32_t)gk_idle,
         .fn_call = (uint32_t)gk_call, .fn_jump = (uint32_t)gk_jump,
         .fn_idiv = (uint32_t)xl_idiv, .fn_udiv = (uint32_t)xl_udiv,
@@ -381,6 +387,12 @@ int xl_boot_translate(uint32_t dol_off) {
     if (getenv("XL_NOCOLD")) x.no_cold = 1;
     if (getenv("XL_NODIRECT")) x.no_direct = 1;
     if (getenv("XL_OLDFRAME")) x.old_frame = 1;
+    if (getenv("XL_KEEPLR")) s_keep_lr = 1;
+    if (getenv("XL_NOCOLLAPSE")) x.no_loop_collapse = 1;
+    if (getenv("XL_NOJTINDEX")) x.no_jt_index = 1;
+    if (getenv("XL_FLATW")) x.flat_weights = 1;
+    if (getenv("XL_NOFORMS")) x.no_forms = 1;
+    if (getenv("XL_NOPLAIN")) s_no_plain = 1;
     if (getenv("XL_PROFILE")) {
         s_prof_cnt = (uint32_t *)calloc(XL_PROF_BLOCKS, 4);
         x.prof_base = (uint32_t)s_prof_cnt;
@@ -391,26 +403,46 @@ int xl_boot_translate(uint32_t dol_off) {
     uint32_t *centry = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);   /* C entry (table, @orig) */
     long *entry = (long *)calloc((size_t)S.ana.nfuncs + 1, sizeof *entry);
     int refused = 0;
-    for (int k = 0; k < S.ana.nfuncs; k++) {
+    /* Code layout: the functions the game runs most ([layout] hot) first and
+     * together, so that the code run every frame spans as few cache lines,
+     * TLB pages and L2 sets as can be; the rest after them, in address order. */
+    int *order = (int *)malloc(((size_t)S.ana.nfuncs + 1) * sizeof *order), norder = 0;
+    uint8_t *placed = (uint8_t *)calloc((size_t)S.ana.nfuncs + 1, 1);
+    if (!getenv("XL_NOLAYOUT"))
+        for (int h = 0; h < xl_cfg.nhot; h++) {
+            int k = func_index(xl_cfg.hot[h]);
+            if (k >= 0 && !placed[k]) { placed[k] = 1; order[norder++] = k; }
+        }
+    int nhot_placed = norder;
+    for (int k = 0; k < S.ana.nfuncs; k++) if (!placed[k]) order[norder++] = k;
+    free(placed);
+    size_t hot_words = 0;
+    for (int o = 0; o < norder; o++) {
+        int k = order[o];
+        if (o == nhot_placed) hot_words = x.n;
         const xa_func *f = &S.ana.funcs[k];
         xl_func xf = { f->start, f->end, is_unchecked(f->start), f->addrs, f->naddrs };
         entry[k] = xl_translate(&x, &xf);
         if (entry[k] < 0) {
             if (refused++ < 8) host_log("translator: %08x not translated: %s at %08x", (unsigned)f->start, x.error, (unsigned)x.error_addr);
-            /* a stub in its place: untranslated(c, start) */
+            /* a stub in its place: untranslated(c, start); translated callers
+             * enter one word early (they need not pass r0 = CPU, r11 has it) */
             entry[k] = (long)x.n;
+            emit_word(&x, 0xE1A0000Bu);                                  /* mov r0, r11 */
             emit_word(&x, 0xE59F1004u);                                  /* ldr r1, [pc, #4] */
             emit_word(&x, 0xE59FC004u);                                  /* ldr r12, [pc, #4] */
             emit_word(&x, 0xE12FFF1Cu);                                  /* bx r12 */
             emit_word(&x, f->start);
             emit_word(&x, (uint32_t)untranslated);
-            S.host[k] = centry[k] = (uint32_t)entry[k];
+            S.host[k] = (uint32_t)entry[k];
+            centry[k] = (uint32_t)entry[k] + 1;
             continue;
         }
         centry[k] = (uint32_t)entry[k];
         S.host[k] = (uint32_t)entry[k] + XL_CENTRY_WORDS;            /* calls from translated code */
     }
     size_t fn_words = x.n;
+    if (nhot_placed == norder) hot_words = x.n;
     /* hooked functions: the table entry (and every call) goes to a thunk that
      * calls the host version, with the translated original for @orig hooks */
     size_t lit_at[64];
@@ -441,12 +473,12 @@ int xl_boot_translate(uint32_t dol_off) {
     s_code_base = (uint32_t)mem;
     for (int h = 0; h < S.nhooks; h++) if (lit_at[h]) x.code[lit_at[h]] = s_code_base + 4 * x.code[lit_at[h]];
     xl_patch(&x, x.code, s_code_base, host_of, NULL);
-    host_exec_write_begin();
-    memcpy(mem, x.code, bytes);
-    host_exec_write_end(mem, bytes);
+    host_exec_copy(mem, x.code, bytes);
 
-    s_fn_host = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
-    for (int k = 0; k < S.ana.nfuncs; k++) s_fn_host[k] = s_code_base + 4 * (uint32_t)entry[k];
+    uint32_t *fn_host = (uint32_t *)calloc((size_t)S.ana.nfuncs + 1, 4);
+    for (int o = 0; o < S.ana.nfuncs; o++) fn_host[o] = s_code_base + 4 * (uint32_t)entry[order[o]];
+    s_fn_order = order;
+    s_fn_host = fn_host;
     s_fn_end = s_code_base + 4 * (uint32_t)fn_words;
     gk_func_table = (gk_func_entry *)calloc((size_t)S.ana.nfuncs + 1, sizeof *gk_func_table);
     for (int k = 0; k < S.ana.nfuncs; k++)
@@ -454,6 +486,7 @@ int xl_boot_translate(uint32_t dol_off) {
     gk_func_count = (uint32_t)S.ana.nfuncs;
     host_log("translator: %u KB of ARM code, translated in %u ms, %u ms in all%s", (unsigned)(bytes >> 10),
              (unsigned)((t2 - t1) / 1000), (unsigned)((host_time_us() - t0) / 1000), refused ? " (some functions refused)" : "");
+    if (nhot_placed) host_log("translator: %d most used functions first (%u KB)", nhot_placed, (unsigned)(hot_words >> 8));
     if (x.nblocks > XL_PROF_BLOCKS) host_fatal("translator: profile has %u blocks", (unsigned)x.nblocks);
     free(x.code); free(x.relocs); free(entry); free(centry);
     return 1;

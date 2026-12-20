@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     summ = calloc((size_t)ana.nfuncs, sizeof *summ);
     xs_sum_input si = { &ana, gp, xt_game_kind, NULL, NULL };
     xs_summaries(&si, summ);
-    xl_env env = { .gk_mem_ptr = 0x81234567u, .irq_flag_ptr = 0x81234568u, .fn_irq = 0x81000001u, .fn_idle = 0x81000003u,
+    xl_env env = { .gk_mem_ptr = 0x81234567u, .fn_irq = 0x81000001u, .fn_idle = 0x81000003u,
                    .fn_call = 0x81000005u, .fn_jump = 0x81000007u, .fn_idiv = 0x81000009u, .fn_udiv = 0x8100000Bu,
                    .fn_slow_r8 = 0x8100000Du, .fn_slow_r16 = 0x8100000Fu, .fn_slow_r32 = 0x81000011u,
                    .fn_slow_w8 = 0x81000013u, .fn_slow_w16 = 0x81000015u, .fn_slow_w32 = 0x81000017u };
@@ -63,7 +63,18 @@ int main(int argc, char **argv) {
     char path[512];
     snprintf(path, sizeof path, "%s/pos.txt", argv[2]); s_pos = fopen(path, "w");
     const char *un = getenv("XT_UNCHECKED");
-    for (int k = 0; k < ana.nfuncs; k++) {
+    /* the device's code order: XT_HOTFILE lists the [layout] hot functions
+     * (one hex address per line), placed first as xl_boot does */
+    int *order = malloc(((size_t)ana.nfuncs + 1) * sizeof *order), norder = 0;
+    uint8_t *placed = calloc((size_t)ana.nfuncs + 1, 1);
+    FILE *hf = getenv("XT_HOTFILE") ? fopen(getenv("XT_HOTFILE"), "r") : NULL;
+    unsigned ha;
+    while (hf && fscanf(hf, "%x", &ha) == 1)
+        for (int k = 0; k < ana.nfuncs; k++) if (ana.funcs[k].start == ha && !placed[k]) { placed[k] = 1; order[norder++] = k; break; }
+    if (hf) fclose(hf);
+    for (int k = 0; k < ana.nfuncs; k++) if (!placed[k]) order[norder++] = k;
+    for (int o = 0; o < ana.nfuncs; o++) {
+        int k = order[o];
         const xa_func *f = &ana.funcs[k];
         int unchecked = 0;
         for (const char *p = un; p && *p;) {

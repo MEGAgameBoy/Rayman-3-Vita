@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     xs_sum_input si = { &ana, gp, xt_game_kind, NULL, NULL };
     xs_summaries(&si, summ);
     /* dummy host addresses: only the code size matters here (two-word constants) */
-    xl_env env = { .gk_mem_ptr = 0x81234567u, .irq_flag_ptr = 0x81234568u, .fn_irq = 0x81000001u, .fn_idle = 0x81000003u,
+    xl_env env = { .gk_mem_ptr = 0x81234567u, .fn_irq = 0x81000001u, .fn_idle = 0x81000003u,
                    .fn_call = 0x81000005u, .fn_jump = 0x81000007u, .fn_idiv = 0x81000009u, .fn_udiv = 0x8100000Bu,
                    .fn_slow_r8 = 0x8100000Du, .fn_slow_r16 = 0x8100000Fu, .fn_slow_r32 = 0x81000011u,
                    .fn_slow_w8 = 0x81000013u, .fn_slow_w16 = 0x81000015u, .fn_slow_w32 = 0x81000017u };

@@ -119,7 +119,7 @@ if(VITA)
   set(VITA_APP_NAME "${R3V_TITLE}")
   set(VITA_TITLEID "${R3V_TITLEID}")
   set(VITA_VERSION "00.10")
-  add_executable(r3vita platform/vita/host_vita.c platform/audio_out.c)
+  add_executable(r3vita platform/vita/host_vita.c platform/vita/membench.c platform/audio_out.c)
   if(R3V_GL)
     target_compile_definitions(r3vita PRIVATE R3V_HAVE_GL)
     # the source version in the log's first line (git commit, read at configure time)
@@ -131,6 +131,13 @@ if(VITA)
   endif()
   target_link_libraries(r3vita r3v_runtime ${R3V_GEN_LIB} r3v_runtime ${R3V_GL_LIBS} m
     SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub ScePower_stub SceSysmodule_stub SceShellSvc_stub)
+  # kubridge (optional kernel plugin): ordinary RX memory for the translated
+  # code when it is loaded; weak imports, so the VPK runs without it
+  if(R3V_XLATE AND EXISTS "$ENV{VITASDK}/arm-vita-eabi/lib/libkubridge_stub_weak.a")
+    target_compile_definitions(r3vita PRIVATE R3V_KUBRIDGE)
+    target_link_libraries(r3vita kubridge_stub_weak SceVshBridge_stub)
+    message(STATUS "kubridge stubs found: the code may go in a kubridge RX block")
+  endif()
   target_compile_options(r3vita PRIVATE -O2 -Wall)
   # The code is far bigger than a Thumb branch reaches (16 MB), so ld adds long-branch
   # veneers; they must not hold absolute addresses, which have no relocation and break

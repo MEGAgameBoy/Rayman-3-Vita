@@ -20,6 +20,7 @@ void gc_run(void);
 
 static const char *s_disc;
 static int s_frames, s_max_frames = 3;
+int r3v_headless_frame(void) { return s_frames; }          /* (gx.c: R3V_RASTER_FROM) */
 static void prof_frame(int frame);
 static const char *s_out = ".";
 
@@ -317,7 +318,7 @@ int main(int argc, char **argv) {
         void gx_replay(const char *); void gc_hw_init(void); void gx_init(void);
         extern uint8_t *gk_mem;
         setenv("R3V_GX_THREAD", "0", 1);
-        if (!gk_mem) gk_mem = (uint8_t *)calloc(1, 0x01800000 + 64);
+        if (!gk_mem) gk_mem = (uint8_t *)calloc(1, 64 + 0x01800000 + 64) + 64;   /* gk_irq_flag in front */
         gc_hw_init(); gx_init();
         gx_replay(getenv("R3V_GXREPLAY"));
         return 0;

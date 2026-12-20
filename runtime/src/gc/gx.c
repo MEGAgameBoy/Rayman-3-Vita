@@ -1048,8 +1048,13 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
     }
 #endif
     static int null_raster = -1;            /* R3V_NULL_RASTER=1: everything but the software rasteriser (profiling) */
-    if (null_raster < 0) null_raster = getenv("R3V_NULL_RASTER") && atoi(getenv("R3V_NULL_RASTER"));
+    static int raster_from = -1;            /* R3V_RASTER_FROM=n (headless tests): the rasteriser from frame n on */
+    if (null_raster < 0) {
+        null_raster = getenv("R3V_NULL_RASTER") && atoi(getenv("R3V_NULL_RASTER"));
+        raster_from = getenv("R3V_RASTER_FROM") ? atoi(getenv("R3V_RASTER_FROM")) : 0;
+    }
     if (null_raster) return;
+    if (raster_from > 0) { extern int r3v_headless_frame(void) __attribute__((weak)); if (!r3v_headless_frame || r3v_headless_frame() < raster_from) return; }
     switch (prim) {
     case 0: for (int i = 0; i + 3 < count; i += 4) { draw_tri(&vs[i], &vs[i + 1], &vs[i + 2]); draw_tri(&vs[i], &vs[i + 2], &vs[i + 3]); } break;
     case 1: for (int i = 0; i + 3 < count; i += 4) { draw_tri(&vs[i], &vs[i + 1], &vs[i + 2]); draw_tri(&vs[i], &vs[i + 2], &vs[i + 3]); } break;
@@ -1754,8 +1759,6 @@ uint64_t gx_wait_us;                            /* stats: CPU side waiting for q
 static volatile uint32_t s_gxe[GXE_CAP][2];
 static volatile uint32_t s_gxe_head, s_gxe_tail;
 
-extern volatile uint32_t gk_irq_flag;
-
 /* GX thread -> CPU: a PE signal (1 finish, 2 token) */
 static void gx_pe_event(int type, uint32_t val) {
     if (!s_gxt_on) {
@@ -1924,7 +1927,7 @@ void gx_bench(const char *path) {
     if (!f) host_fatal("cannot open %s", path);
     char magic[4];
     if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GXC1", 4)) host_fatal("%s: not a GX capture", path);
-    if (!gk_mem) gk_mem = (uint8_t *)calloc(1, GK_MEM1_SIZE + 64);
+    if (!gk_mem) gk_mem = (uint8_t *)calloc(1, 64 + GK_MEM1_SIZE + 64) + 64;
     if (fread(gk_mem, 1, GK_MEM1_SIZE, f) != GK_MEM1_SIZE) host_fatal("%s: short", path);
     gxcap_rec *r = NULL; int n = 0, cap = 0;
     long total = 0;

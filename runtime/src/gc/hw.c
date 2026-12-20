@@ -14,7 +14,6 @@
 #include <string.h>
 
 uint8_t *gk_mem;
-volatile uint32_t gk_irq_flag;
 static uint8_t *s_aram;
 static uint8_t s_lc[0x4000];              /* locked L1 cache, 0xE0000000 */
 static uint64_t s_tb_base_us;
@@ -27,13 +26,16 @@ void gc_mem_init(void) {
      * pointer can reach up to 32 MB. The desktop backs all of it; the Vita
      * keeps 24 MB (25 MB of physically contiguous memory is what is free) and
      * relies on the game never going past its 24 MB, as on the hardware. */
+    /* 64 bytes in front of guest RAM: the interrupt flag (gk_irq_flag) is
+     * the last word of them, alone in its cache line */
 #ifdef __vita__
-    gk_mem = (uint8_t *)host_alloc_guest_ram(GK_MEM1_SIZE + 64);
+    uint8_t *base = (uint8_t *)host_alloc_guest_ram(64 + GK_MEM1_SIZE + 64);
 #else
-    gk_mem = (uint8_t *)host_alloc_guest_ram(0x02000000u + 64);
+    uint8_t *base = (uint8_t *)host_alloc_guest_ram(64 + 0x02000000u + 64);
 #endif
     s_aram = (uint8_t *)calloc(1, 16 << 20);
-    if (!gk_mem || !s_aram) host_fatal("out of memory allocating guest RAM");
+    if (!base || !s_aram) host_fatal("out of memory allocating guest RAM");
+    gk_mem = base + 64;
     s_tb_base_us = host_time_us();
 }
 

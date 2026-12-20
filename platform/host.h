@@ -55,12 +55,13 @@ void     host_gl_swap(void);
 void     host_audio_push(const int16_t *samples, int frames, int rate);
 
 /* Executable memory for the translator (R3V_XLATE builds): host_exec_alloc
- * returns a block the runtime fills between host_exec_write_begin and
- * host_exec_write_end (which makes the new code visible to the CPU), or NULL
- * when the host cannot run generated code. */
+ * returns a block (or NULL when the host cannot run generated code) that the
+ * runtime fills with host_exec_copy, which also makes the new code visible
+ * to the CPU. */
 void    *host_exec_alloc(size_t size);
-void     host_exec_write_begin(void);
-void     host_exec_write_end(void *addr, size_t size);
+void     host_exec_copy(void *dst, const void *src, size_t size);
+/* start-up timings of guest RAM for the log (Vita; elsewhere nothing) */
+void     host_membench(void);
 
 /* Game data: the user's own disc image (ISO/GCM). */
 const char *host_disc_path(void);

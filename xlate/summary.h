@@ -31,7 +31,10 @@ void xs_clobbers(const xs_input *in, uint64_t *clob);
  * call site must have in the struct before the call (U less the preserved
  * registers it saves and restores, plus W and r1, r2, r13). */
 typedef struct { uint32_t g, f0, f1; } xs_regs;   /* GPRs, frN.ps0, frN.ps1 */
-typedef struct { xs_regs u, w, uc; int all; } xs_summary;
+/* lr: the function (or a function it jumps on to) may use the LR value its
+ * caller set for more than saving it in its stack frame and returning, so
+ * a bl to it must set LR (the translator returns through the host stack) */
+typedef struct { xs_regs u, w, uc; int all; int lr; } xs_summary;
 enum { XS_PLAIN, XS_HOOK, XS_HOOK_ABI, XS_EXACT, XS_CTX_SAVE, XS_CTX_LOAD };
 typedef struct {
     const xa_result *ana;

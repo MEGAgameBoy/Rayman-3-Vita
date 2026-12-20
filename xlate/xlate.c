@@ -39,7 +39,9 @@ enum { RC = R11, RMEM = R10 };      /* CPU *c, guest RAM base */
 #define CACHE_FIRST R4
 #define CACHE_N 6
 
-typedef struct { size_t at; int insn; int kind; } fixup;   /* kind 0: to insn label, 1: to epilogue */
+/* kind 0: branch to insn's label, 1: branch to the epilogue, 2: data word of
+ * a jump table = byte offset of insn's label from word `base` */
+typedef struct { size_t at; int insn; int kind; size_t base; } fixup;
 
 typedef struct {
     xl_ctx *x;
@@ -301,7 +303,7 @@ static void to_r1(T *t, int reg) { if (reg != R1) emit(t, a32_dp_r(C_AL, DP_MOV,
 
 static void add_fixup(T *t, int insn, int kind) {
     if (t->nfx == t->capfx) { t->capfx = t->capfx ? t->capfx * 2 : 64; t->fx = realloc(t->fx, (size_t)t->capfx * sizeof *t->fx); }
-    t->fx[t->nfx++] = (fixup){ t->x->n, insn, kind };
+    t->fx[t->nfx++] = (fixup){ t->x->n, insn, kind, 0 };
 }
 /* index of a guest address among the function's instructions, -1 if outside */
 static int insn_index(T *t, uint32_t addr) {
@@ -347,6 +349,40 @@ static int is_poll_loop(T *t, int k, int tk) {
     if ((a.op != OP_lwz && a.op != OP_lhz && a.op != OP_lbz) || (a.a != 2 && a.a != 13)) return 0;
     return (b.op == OP_cmpli || b.op == OP_cmpi) && b.a == a.d && b.imm == 0;
 }
+/* A cache maintenance loop: "L: dcbf/dcbi/dcbst/dcbt/icbi ...; addi rX,rX,n;
+ * bdnz L" (DCFlushRange, DCInvalidateRange ...). The cache operations do
+ * nothing here, so at the bdnz the remaining CTR - 1 rounds only add to the
+ * pointers: done at once, and the loop is left. */
+static int cacheop_loop(T *t, int k, int tk) {
+    int bo = t->ins[k].bo, ops = 0;
+    if (!(bo & 0x10) || (bo & 0x06) || tk >= k) return 0;
+    for (int j = tk; j < k; j++) {
+        const ppc_insn *b = &t->ins[j];
+        if (b->addr != t->ins[tk].addr + 4u * (uint32_t)(j - tk)) return 0;
+        if (j > tk && t->is_target[j]) return 0;
+        if (b->op == OP_dcbf || b->op == OP_dcbi || b->op == OP_dcbst || b->op == OP_dcbt || b->op == OP_dcbtst || b->op == OP_icbi) ops++;
+        else if (!(b->op == OP_addi && b->d == b->a && b->a != 0)) return 0;
+    }
+    return ops > 0 && t->ins[k].addr == t->ins[tk].addr + 4u * (uint32_t)(k - tk) && !t->is_target[k];
+}
+static void cacheop_collapse(T *t, int k, int tk) {
+    int32_t step[32] = {0};
+    for (int j = tk; j < k; j++) if (t->ins[j].op == OP_addi) step[t->ins[j].d] += t->ins[j].imm;
+    ldr_c(t, R12, OFF_CTR);
+    emit(t, a32_dp_i(C_AL, DP_SUB, 0, R12, R12, 1));          /* rounds still to go (CTR 0: 2^32 - 1) */
+    for (int g = 1; g < 32; g++) {
+        int32_t st = step[g];
+        if (!st) continue;
+        int h = t->host[g], v = h >= 0 ? h : R0;
+        if (h < 0) ldr_c(t, R0, OFF_R(g));
+        uint32_t m = st > 0 ? (uint32_t)st : (uint32_t)-st;
+        if ((m & (m - 1)) == 0) emit(t, a32_dp_r(C_AL, st > 0 ? DP_ADD : DP_SUB, 0, v, v, R12, SH_LSL, __builtin_ctz(m)));
+        else { mov32(t, R1, (uint32_t)st); emit(t, a32_mul(C_AL, R2, R12, R1)); emit(t, a32_dp_r(C_AL, DP_ADD, 0, v, v, R2, SH_LSL, 0)); }
+        if (h < 0) str_c(t, R0, OFF_R(g));
+    }
+    emit(t, a32_dp_i(C_AL, DP_MOV, 0, R12, 0, 0));
+    str_c(t, R12, OFF_CTR);
+}
 static int foff(int n, int lane) { return lane ? OFF_F1(n) : OFF_F0(n); }
 static void spill_all(T *t) {
     if (t->mir) refuse(t, "internal: spill with ps1 pending", 0);
@@ -391,8 +427,7 @@ static void idle_call(T *t) {
     reload_all(t);
 }
 static void irq_check(T *t) {
-    mov32(t, R3, t->x->env->irq_flag_ptr);
-    emit(t, a32_ldst_i(C_AL, 1, 0, R3, R3, 0));
+    emit(t, a32_ldst_i(C_AL, 1, 0, R3, RMEM, -4));          /* gk_irq_flag: the word below guest RAM */
     emit(t, a32_dp_i(C_AL, DP_CMP, 1, 0, R3, 0));
     cold_mark m = cold_begin(t, C_NE);
     /* gk_irq(c) with the guest registers in memory */
@@ -583,11 +618,12 @@ static void emit_call(T *t, uint32_t target, int kind, uint32_t host) {
 static void call_guest(T *t, uint32_t target) {
     int kind;
     uint32_t host = resolve(t, target, &kind);
-    xl_callsum cs;
+    xl_callsum cs = { 0 };
     int known = kind != XR_UNKNOWN && kind != XR_SAVEPOINT && t->x->callsum && t->x->callsum(t->x->user, target, &cs);
     if (!known) spill_all(t);
     else spill_mask(t, cs.uc_g, cs.uc_l | hi_lanes(t));     /* what the callee may read */
-    emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
+    if (!(known && cs.plain && kind == XR_DEFER))           /* (a translated callee's fast entry has r11) */
+        emit(t, a32_dp_r(C_AL, DP_MOV, 0, R0, 0, RC, SH_LSL, 0));
     if (kind == XR_SAVEPOINT) {
         /* if (setjmp(*gk_savepoint(c, c->r[3])) == 0) f(c); the context may be
          * resumed later through longjmp, with everything reloaded from the struct */
@@ -634,6 +670,15 @@ static void call_indirect(T *t, int treg) {
     reload_all(t);
 }
 static void set_lr(T *t, uint32_t v) { mov32(t, R3, v); str_c(t, R3, OFF_LR); }
+/* LR for a bl to a guest function: left alone when the callee only saves and
+ * restores it (returns go through the host stack) */
+static void set_lr_for(T *t, uint32_t v, uint32_t target) {
+    int kind;
+    resolve(t, target, &kind);
+    xl_callsum cs = { 0 };
+    if (kind != XR_UNKNOWN && kind != XR_SAVEPOINT && t->x->callsum && t->x->callsum(t->x->user, target, &cs) && cs.lr_free) return;
+    set_lr(t, v);
+}
 
 /* branch condition of a bc/bclr/bcctr: decrements CTR when asked and returns the
  * ARM condition under which the branch is taken. *skip is set to the index of a
@@ -713,13 +758,13 @@ static void insn(T *t, int k) {
     }
     case OP_add: case OP_subf: case OP_addc: case OP_subfc: {
         if (i->oe) { refuse(t, "OE form", i->addr); return; }
-        int a = rd_g(t, i->a, R0), b = rd_g(t, i->b, R1);
+        int a = rd_g(t, i->a, R0), b = rd_g(t, i->b, R1), d = t->x->no_forms ? R2 : dst_g(t, i->d, R2);
         int s = op == OP_addc || op == OP_subfc;
-        if (op == OP_add || op == OP_addc) emit(t, a32_dp_r(C_AL, DP_ADD, s, R2, a, b, SH_LSL, 0));
-        else emit(t, a32_dp_r(C_AL, DP_SUB, s, R2, b, a, SH_LSL, 0));        /* b - a */
+        if (op == OP_add || op == OP_addc) emit(t, a32_dp_r(C_AL, DP_ADD, s, d, a, b, SH_LSL, 0));
+        else emit(t, a32_dp_r(C_AL, DP_SUB, s, d, b, a, SH_LSL, 0));         /* b - a */
         if (s) { emit(t, a32_dp_i(C_AL, DP_MOV, 0, R3, 0, 0)); emit(t, a32_dp_i(C_CS, DP_MOV, 0, R3, 0, 1)); str_c(t, R3, OFF_CA); }
-        commit_g(t, i->d, R2);
-        if (i->rc) cr0_of(t, R2);
+        commit_g(t, i->d, d);
+        if (i->rc) cr0_of(t, d);
         break;
     }
     case OP_adde: case OP_addze: case OP_addme: case OP_subfe: case OP_subfze: case OP_subfme: {
@@ -817,6 +862,26 @@ static void insn(T *t, int k) {
     case OP_rlwinm: case OP_rlwimi: case OP_rlwnm: {
         uint32_t m = mask32(i->mb, i->me);
         int s = rd_g(t, i->d, R0);
+        if (op == OP_rlwinm && !t->x->no_forms) {   /* one ARM instruction for the usual forms */
+            int d = dst_g(t, i->a, R2), sh = i->sh, mb = i->mb, me = i->me;
+            if (m == 0xFFFFFFFFu) {                                           /* rotlwi */
+                if (sh) emit(t, a32_dp_r(C_AL, DP_MOV, 0, d, 0, s, SH_ROR, 32 - sh));
+                else if (d != s) emit(t, a32_dp_r(C_AL, DP_MOV, 0, d, 0, s, SH_LSL, 0));
+            } else if (sh == 0) {                                             /* clrlwi, clrrwi, masks */
+                if (a32_imm(m) < 0 && a32_imm(~m) < 0 && !(m & (m + 1))) emit(t, a32_ubfx(C_AL, d, s, 0, __builtin_popcount(m)));
+                else dp_imm(t, DP_AND, 0, d, s, m);
+            }
+            else if (mb == 0 && me == 31 - sh) emit(t, a32_dp_r(C_AL, DP_MOV, 0, d, 0, s, SH_LSL, sh));   /* slwi */
+            else if (me == 31 && mb == 32 - sh) emit(t, a32_dp_r(C_AL, DP_MOV, 0, d, 0, s, SH_LSR, mb)); /* srwi */
+            else if (me == 31 && mb <= me && 32 - mb <= sh) emit(t, a32_ubfx(C_AL, d, s, 32 - sh, 32 - mb)); /* extrwi */
+            else {
+                emit(t, a32_dp_r(C_AL, DP_MOV, 0, R2, 0, s, SH_ROR, 32 - sh));
+                dp_imm(t, DP_AND, 0, d, R2, m);
+            }
+            commit_g(t, i->a, d);
+            if (i->rc) cr0_of(t, d);
+            break;
+        }
         if (op == OP_rlwnm) {
             int b = rd_g(t, i->b, R1);
             emit(t, a32_dp_i(C_AL, DP_AND, 0, R3, b, 31));
@@ -913,6 +978,17 @@ static void insn(T *t, int k) {
         int size = (op == OP_stw || op == OP_stwu || op == OP_stwx || op == OP_stwux) ? 4 :
                    (op == OP_stb || op == OP_stbu || op == OP_stbx || op == OP_stbux) ? 1 : 2;
         if (upd && i->a == 0) { refuse(t, "invalid update form", i->addr); return; }
+        if (op == OP_stwu && t->host[i->a] >= 0 && unchk_d(t, i) && !t->x->no_direct && !t->x->no_forms) {
+            /* stwu to RAM with rA cached (stack frames: stwu r1,-n(r1)): swap the
+             * old value first, update rA in place, store through it */
+            int ah = t->host[i->a], v = rd_g(t, i->d, R1);
+            emit(t, a32_rev(C_AL, R3, v));
+            if (i->imm) dp_imm(t, i->imm >= 0 ? DP_ADD : DP_SUB, 0, ah, ah, (uint32_t)(i->imm >= 0 ? i->imm : -i->imm));
+            emit(t, a32_dp_i(C_AL, DP_BIC, 0, R2, ah, a32_imm(0xFE000000u)));
+            emit(t, a32_ldst_r(C_AL, 0, 0, R3, RMEM, R2));
+            commit_g(t, i->a, ah);
+            break;
+        }
         if (x) ea_x(t, i); else if (upd) ea_d(t, i); else ea_d_nu(t, i);
         int v = rd_g(t, i->d, R1);
         if ((upd && i->d == i->a) || t->x->no_direct) { to_r1(t, v); v = R1; }   /* the old value (stwu r1,-n(r1) stores the old r1) */
@@ -1000,7 +1076,7 @@ static void insn(T *t, int k) {
     /* ---- branches */
     case OP_b: {
         if (i->lk && i->target == i->addr + 4) { set_lr(t, i->addr + 4); break; }   /* bl $+4 reads the PC */
-        if (i->lk) { set_lr(t, i->addr + 4); call_guest(t, i->target); break; }
+        if (i->lk) { set_lr_for(t, i->addr + 4, i->target); call_guest(t, i->target); break; }
         int tk = insn_index(t, i->target);
         if (tk < 0) { jump_guest(t, i->target); break; }
         if (tk <= k) { if (is_poll_loop(t, k, tk)) idle_call(t); else irq_check(t); }
@@ -1009,12 +1085,16 @@ static void insn(T *t, int k) {
     }
     case OP_bc: {
         if (i->lk && i->target == i->addr + 4 && ppc_bo_always(i->bo)) { set_lr(t, i->addr + 4); break; }
+        if (!i->lk && !t->x->no_loop_collapse) {
+            int tk = insn_index(t, i->target);
+            if (tk >= 0 && cacheop_loop(t, k, tk)) { cacheop_collapse(t, k, tk); break; }
+        }
         size_t skip;
         int cond = bc_cond(t, i->bo, i->bi, &skip);
         int tk = insn_index(t, i->target);
         if (i->lk || tk < 0) {
             size_t at = cond_begin(t, cond);
-            if (i->lk) { set_lr(t, i->addr + 4); call_guest(t, i->target); }
+            if (i->lk) { set_lr_for(t, i->addr + 4, i->target); call_guest(t, i->target); }
             else jump_guest(t, i->target);
             cond_end(t, cond, at);
         } else if (tk <= k) {
@@ -1052,6 +1132,54 @@ static void insn(T *t, int k) {
             const uint32_t *tg = NULL;
             int nt = t->x->jumptable ? t->x->jumptable(t->x->user, i->addr, &tg) : 0;
             size_t at = cond_begin(t, cond);
+            uint32_t lo_t = 0xFFFFFFFFu, hi_t = 0;
+            for (int j = 0; j < nt; j++) { if (tg[j] < lo_t) lo_t = tg[j]; if (tg[j] > hi_t) hi_t = tg[j]; }
+            uint32_t nidx = nt ? ((hi_t - lo_t) >> 2) + 1 : 0;
+            int distinct = 0;
+            uint8_t *slot_used = nt && nidx <= 1024 ? calloc(nidx, 1) : NULL;
+            if (slot_used) for (int j = 0; j < nt; j++) if (!((tg[j] - lo_t) & 3) && !slot_used[(tg[j] - lo_t) >> 2]++) distinct++;
+            if (slot_used && distinct >= 4 && !t->x->no_jt_index) {
+                /* indexed: (ctr - first) / 4 picks a table word, the byte offset of
+                 * the target's code from the table (position independent) */
+                ldr_c(t, R2, OFF_CTR);
+                mov32(t, R3, lo_t);
+                emit(t, a32_dp_r(C_AL, DP_SUB, 0, R3, R2, R3, SH_LSL, 0));
+                emit(t, a32_dp_r(C_AL, DP_MOV, 0, R3, 0, R3, SH_LSR, 2));
+                mov32(t, R12, nidx - 1);
+                emit(t, a32_dp_r(C_AL, DP_CMP, 1, 0, R3, R12, SH_LSL, 0));
+                size_t to_default = t->x->n; emit(t, 0);
+                emit(t, a32_ldst_rs(C_AL, 1, 0, R3, PC, R3, SH_LSL, 2));      /* ldr r3, [pc, r3, lsl #2] */
+                emit(t, a32_dp_r(C_AL, DP_ADD, 0, PC, PC, R3, SH_LSL, 0));       /* add pc, pc, r3 */
+                size_t tab = t->x->n, base = tab + 1;                            /* the add reads pc = tab + 1 */
+                for (uint32_t q = 0; q < nidx; q++) emit(t, 0);
+                memset(slot_used, 0, nidx);
+                /* each target once: a forward label, or a stub for targets
+                 * behind (interrupt check first) or outside the function */
+                for (int j = 0; j < nt; j++) {
+                    if ((tg[j] - lo_t) & 3) continue;
+                    uint32_t q = (tg[j] - lo_t) >> 2;
+                    if (slot_used[q]) continue;
+                    slot_used[q] = 1;
+                    size_t slot = tab + q;
+                    int tk = insn_index(t, tg[j]);
+                    if (tk >= 0 && tk > k) {
+                        size_t keep = t->x->n; t->x->n = slot;
+                        add_fixup(t, tk, 0); t->fx[t->nfx - 1].kind = 2; t->fx[t->nfx - 1].base = base;
+                        t->x->n = keep;
+                        continue;
+                    }
+                    t->x->code[slot] = (uint32_t)((t->x->n - base) * 4);
+                    if (tk >= 0) {
+                        if (is_poll_loop(t, k, tk)) idle_call(t); else irq_check(t);
+                        add_fixup(t, tk, 0); emit(t, a32_b(C_AL, 0));
+                    } else jump_guest(t, tg[j]);
+                }
+                /* the slots between the targets, and an index out of range: the default */
+                t->x->code[to_default] = a32_b(C_HI, (int32_t)(t->x->n - to_default - 2));
+                for (uint32_t q = 0; q < nidx; q++) if (!slot_used[q]) t->x->code[tab + q] = (uint32_t)((t->x->n - base) * 4);
+                nt = 0;                                                           /* (no compare chain) */
+            }
+            free(slot_used);
             for (int j = 0; j < nt; j++) {
                 if (j && tg[j] == tg[j - 1]) continue;
                 ldr_c(t, R2, OFF_CTR);
@@ -1831,7 +1959,9 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
     x->error = NULL;
     size_t entry = x->n;
 
-    int cnt[32] = {0}, fcnt[64] = {0};
+    int64_t cnt[32] = {0}, fcnt[64] = {0};
+    uint32_t *g_use = malloc((size_t)t.n * 8);           /* GPRs each instruction reads, writes */
+    uint64_t *l_use = malloc((size_t)t.n * 16);          /* FPR lanes (deferred ps1 writes left out) */
     for (int k = 0; k < t.n; k++) {
         uint32_t at = f->addrs ? f->addrs[k] : f->start + 4u * (uint32_t)k;
         const uint8_t *p = x->guest_ptr(at);
@@ -1840,15 +1970,13 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         uint32_t rd, wr;
         xl_insn_gprs(&t.ins[k], &rd, &wr);
         t.written |= wr;
-        for (uint32_t m = rd; m; m &= m - 1) cnt[__builtin_ctz(m)]++;
-        for (uint32_t m = wr; m; m &= m - 1) cnt[__builtin_ctz(m)]++;
+        g_use[2 * k] = rd | wr; g_use[2 * k + 1] = 0;
         uint64_t frd, fwr;
         xl_insn_lanes(&t.ins[k], &frd, &fwr);
         t.fwritten |= fwr;
         uint64_t fcw = fwr;
         if (!x->no_mirror && mirror_op(t.ins[k].op)) fcw &= ~(2ull << (2 * t.ins[k].d));   /* ps1 deferred */
-        for (uint64_t m = frd; m; m &= m - 1) fcnt[__builtin_ctzll(m)]++;
-        for (uint64_t m = fcw; m; m &= m - 1) fcnt[__builtin_ctzll(m)]++;
+        l_use[2 * k] = frd | fcw; l_use[2 * k + 1] = 0;
         t.label[k] = -1;
     }
     {                                       /* branch targets start basic blocks */
@@ -1864,6 +1992,28 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
         }
     }
     if (!x->no_cr_elim) cr_analyze(&t);
+    {   /* how often each register is used, weighted by loop nesting: every
+         * backward branch inside the function adds a level to the
+         * instructions it spans, and a level counts 8 times more, so the
+         * registers of inner loops win the cache registers */
+        uint8_t *depth = calloc((size_t)t.n, 1);
+        if (!x->flat_weights)
+            for (int k = 0; k < t.n; k++) {
+                const ppc_insn *i = &t.ins[k];
+                if ((i->op != OP_b && i->op != OP_bc) || i->lk) continue;
+                int tk = insn_index(&t, i->target);
+                if (tk >= 0 && tk <= k) for (int j = tk; j <= k; j++) if (depth[j] < 4) depth[j]++;
+            }
+        for (int k = 0; k < t.n; k++) {
+            int64_t wt = (int64_t)1 << (3 * depth[k]);
+            for (int h = 0; h < 2; h++) {
+                for (uint32_t m = g_use[2 * k + h]; m; m &= m - 1) cnt[__builtin_ctz(m)] += wt;
+                for (uint64_t m = l_use[2 * k + h]; m; m &= m - 1) fcnt[__builtin_ctzll(m)] += wt;
+            }
+        }
+        free(depth);
+    }
+    free(g_use); free(l_use);
     /* cache the most used GPRs (r1 often, r3-r12 in leaf code) */
     memset(t.host, -1, sizeof t.host);
     for (int h = 0; h < CACHE_N; h++) {
@@ -1981,6 +2131,7 @@ long xl_translate(xl_ctx *x, const xl_func *f) {
 
     if (!t.fail) {
         for (int j = 0; j < t.nfx; j++) {
+            if (t.fx[j].kind == 2) { x->code[t.fx[j].at] = (uint32_t)((t.label[t.fx[j].insn] - (long)t.fx[j].base) * 4); continue; }
             long to = t.fx[j].kind ? epi : t.label[t.fx[j].insn];
             uint32_t w = x->code[t.fx[j].at];
             x->code[t.fx[j].at] = (w & 0xFF000000u) | ((uint32_t)(to - (long)t.fx[j].at - 2) & 0xFFFFFF);

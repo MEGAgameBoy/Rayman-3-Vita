@@ -34,7 +34,6 @@ enum {
 typedef struct {
     /* host addresses the generated code calls or reads (absolute, A32 movw/movt) */
     uint32_t gk_mem_ptr;          /* &gk_mem */
-    uint32_t irq_flag_ptr;        /* &gk_irq_flag */
     uint32_t fn_irq;              /* void gk_irq(CPU *) */
     uint32_t fn_call, fn_jump;    /* void gk_call(CPU *, uint32_t), gk_jump(CPU *, uint32_t) */
     uint32_t fn_idiv, fn_udiv;    /* int32 a/b, uint32 a/b (b != 0) */
@@ -51,6 +50,8 @@ typedef struct {
 typedef struct xl_callsum {
     uint32_t uc_g, w_g;           /* GPRs to store before the call / that may change */
     uint64_t uc_l, w_l;           /* FPR lanes, the same (bit 2n: frN.ps0, 2n + 1: ps1) */
+    int lr_free;                  /* the callee does not use the LR a bl sets: the bl leaves LR alone */
+    int plain;                    /* translated code (not host code): its fast entry needs no r0 = CPU */
 } xl_callsum;
 
 /* Every translated function starts with a C entry (r0 = CPU, any r10/r11)
@@ -81,6 +82,10 @@ typedef struct {
     int no_mirror;                /* write ps1 with every single-precision result at once */
     int no_cold;                  /* tests: slow paths inline */
     int no_entry_live;            /* tests: the prologue loads every cached register */
+    int no_loop_collapse;
+    int no_jt_index;
+    int no_forms;                 /* tests: add/subf, rlwinm, stwu through temporaries as before */              /* tests: switch tables as compare chains */         /* tests: run cache maintenance loops round by round */
+    int flat_weights;             /* tests: register choice by plain use counts (no loop weighting) */
     int no_direct;                /* tests: loads and stores through r0 / r1 */
     int old_frame;                /* tests: every function pushes r3-r11 and sets r10/r11 itself */
     void (*on_insn)(void *user, uint32_t guest, size_t pos);   /* tests: where each instruction's code starts */

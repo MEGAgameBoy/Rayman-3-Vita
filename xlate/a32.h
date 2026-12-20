@@ -52,6 +52,10 @@ static inline uint32_t a32_ldst_r(int cond, int load, int byte, int rd, int rn, 
     return A32_COND(cond) | 0x07800000u | (uint32_t)byte << 22 | (uint32_t)load << 20 |
            (uint32_t)rn << 16 | (uint32_t)rd << 12 | (uint32_t)rm;
 }
+/* ldr/str (word or byte) with a shifted register offset: [rn, rm, sht #shn] */
+static inline uint32_t a32_ldst_rs(int cond, int load, int byte, int rd, int rn, int rm, int sht, int shn) {
+    return a32_ldst_r(cond, load, byte, rd, rn, rm) | (uint32_t)(shn & 31) << 7 | (uint32_t)sht << 5;
+}
 /* halfword / signed loads: kind 0xB = h (ldrh/strh), 0xF = sh (ldrsh), 0xD = sb (ldrsb) */
 static inline uint32_t a32_ldsth_r(int cond, int load, int kind, int rd, int rn, int rm) {
     return A32_COND(cond) | 0x01800000u | (uint32_t)load << 20 | (uint32_t)rn << 16 | (uint32_t)rd << 12 |

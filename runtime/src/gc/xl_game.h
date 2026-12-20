@@ -18,6 +18,8 @@ typedef struct {
     const char *sp_rel_sha1; uint32_t sp_rel_base;
     const xl_hook_cfg *sp_hooks; int nsp_hooks;
     const uint32_t (*unchecked)[2]; int nunchecked;
+    /* [layout] hot: functions to place first, most used first (code layout only) */
+    const uint32_t *hot; int nhot;
 } xl_game_cfg;
 
 extern const xl_game_cfg xl_cfg;

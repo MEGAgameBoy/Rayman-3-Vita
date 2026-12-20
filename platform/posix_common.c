@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -128,5 +129,9 @@ void *host_exec_alloc(size_t size) {
     void *p = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
-void host_exec_write_begin(void) {}
-void host_exec_write_end(void *addr, size_t size) { __builtin___clear_cache((char *)addr, (char *)addr + size); }
+void host_exec_copy(void *dst, const void *src, size_t size) {
+    memcpy(dst, src, size);
+    __builtin___clear_cache((char *)dst, (char *)dst + size);
+}
+
+void host_membench(void) { }
