@@ -39,6 +39,22 @@ enum { R_ARM_NONE = 0, R_ARM_ABS32 = 2, R_ARM_REL32 = 3, R_ARM_CALL = 28, R_ARM_
        R_ARM_THM_MOVT_ABS = 48, R_ARM_THM_JUMP19 = 51, R_ARM_THM_CALL = 10, R_ARM_THM_JUMP24 = 30 };
 
 static char s_err[160];
+
+/* the file's functions by host address, for the log's loop samples */
+static struct fmap { uint32_t host, guest; } *s_fmap;
+static int s_nfmap;
+static uint32_t s_code_end;
+static int fmap_cmp(const void *a, const void *b) {
+    uint32_t x = ((const struct fmap *)a)->host, y = ((const struct fmap *)b)->host;
+    return x < y ? -1 : x > y;
+}
+uint32_t xl_module_guest_of_host(uintptr_t pc) {
+    if (!s_nfmap || pc < s_fmap[0].host || pc >= s_code_end) return 0;
+    int lo = 0, hi = s_nfmap - 1;
+    while (lo < hi) { int mid = (lo + hi + 1) / 2; if (s_fmap[mid].host <= pc) lo = mid; else hi = mid - 1; }
+    return s_fmap[lo].guest;
+}
+void gc_prof_enable(int n);
 #define FAIL(...) do { snprintf(s_err, sizeof s_err, __VA_ARGS__); goto fail; } while (0)
 
 /* ---- Thumb-2 and ARM instruction fields */
@@ -238,6 +254,7 @@ static int load(const char *path) {
 
     /* the file's own tables */
     const void *tab = NULL, *cnt = NULL, *abi = NULL, *sha = NULL, *entry = NULL, *bssa = NULL, *bsss = NULL, *rc = NULL, *rt = NULL;
+    const void *marks = NULL;
     for (uint32_t k = 1; k < nsym; k++) {
         if (!sym[k].name || sym[k].shndx == SHN_UNDEF || sym[k].shndx >= eh.shnum || !buf[sym[k].shndx]) continue;
         const char *n = str + sym[k].name;
@@ -251,6 +268,7 @@ static int load(const char *path) {
         else if (!strcmp(n, "gk_image_bss_size")) bsss = at;
         else if (!strcmp(n, "gk_rel_count")) rc = at;
         else if (!strcmp(n, "gk_rel_table")) rt = at;
+        else if (!strcmp(n, "gk_gen_marks")) marks = at;
     }
     if (!tab || !cnt || !sha || !entry || !bssa || !bsss || !rc || !rt) FAIL("its tables are missing");
     if (!abi || strcmp((const char *)abi, R3V_GEN_ABI))
@@ -263,6 +281,20 @@ static int load(const char *path) {
 
     host_exec_copy(code, text, tsize);
     free(text); text = NULL;
+    /* function names for the log: f_XXXXXXXX (and the _orig bodies of hooked ones) */
+    s_fmap = (struct fmap *)malloc(sizeof *s_fmap * nsym);
+    s_nfmap = 0;
+    for (uint32_t k = 1; s_fmap && k < nsym; k++) {
+        const char *n = str + sym[k].name;
+        if ((sym[k].info & 0xF) != 2 || sym[k].shndx >= eh.shnum || !(sh[sym[k].shndx].flags & SHF_EXECINSTR) ||
+            n[0] != 'f' || n[1] != '_' || strspn(n + 2, "0123456789ABCDEF") != 8 || (n[10] && strcmp(n + 10, "_orig")))
+            continue;
+        s_fmap[s_nfmap].host = symaddr[k] & ~1u;
+        s_fmap[s_nfmap].guest = (uint32_t)strtoul(n + 2, NULL, 16);
+        s_nfmap++;
+    }
+    if (s_nfmap) qsort(s_fmap, (size_t)s_nfmap, sizeof *s_fmap, fmap_cmp);
+    s_code_end = (uint32_t)(uintptr_t)code + veneers;
     gk_func_table = (gk_func_entry *)(uintptr_t)tab;      /* stays: the data block is never freed */
     gk_func_count = n_fn;
     memcpy(&gk_image_entry, entry, 4);
@@ -271,9 +303,12 @@ static int load(const char *path) {
     snprintf(gk_image_sha1, 41, "%s", (const char *)sha);
     gk_rel_count = n_rel;
     memcpy(gk_rel_table, rt, sizeof(gk_rel_entry) * n_rel);
-    host_log("game code: %s, %u functions, %u KB of code, %u relocations, %u runtime links (%u ms)", path,
-             (unsigned)n_fn, (unsigned)((veneers) >> 10), (unsigned)nrel, (unsigned)nimp,
-             (unsigned)((host_time_us() - t0) / 1000));
+    {   uint32_t m = 0;
+        if (marks) { memcpy(&m, marks, 4); if (m) gc_prof_enable((int)n_fn); }
+        host_log("game code: %s, %u functions, %u KB of code, %u relocations, %u runtime links (%u ms)%s", path,
+                 (unsigned)n_fn, (unsigned)((veneers) >> 10), (unsigned)nrel, (unsigned)nimp,
+                 (unsigned)((host_time_us() - t0) / 1000), m ? "; time profile in the log" : "");
+    }
     free(sh); free(base); free(buf); free(sym); free(str); free(symaddr);
     return 1;
 fail:

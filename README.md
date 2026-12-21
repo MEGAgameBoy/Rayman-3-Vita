@@ -191,7 +191,10 @@ the [kubridge](https://github.com/bythos14/kubridge) plugin; `R3V_CODEMEM=kubrid
 uses the latter anyway, `R3V_MEMBENCH=1` logs the start-up memory timings again.
 `R3V_PROFILE=1` adds a time profile of the game's functions to the log (`perf:   time
 profile`, from a 1 kHz sample of the running function, with the runtime's own work in
-categories; a few % slower). The log always has the game thread's CPU performance
+categories; a few % slower). Code compiled on a PC (a game code file or a personal
+build) carries the profile marks already (the generator writes them; set
+`GK_PROFILE_MARKS=0` when building to leave them out), so there the profile is on
+unless `R3V_PROFILE=0`. The log always has the game thread's CPU performance
 counters (`perf:   cpu counters`: cycles, instructions, cache and TLB misses, branch
 mispredictions, stalls; a new group of events every 5 seconds; `R3V_PMU=0` turns them off).
 

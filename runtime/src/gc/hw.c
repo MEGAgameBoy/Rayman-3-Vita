@@ -1717,6 +1717,19 @@ static void irq_(CPU *restrict c) {
 uint32_t *gc_prof_counts; int gc_prof_n;
 static uint32_t s_prof_total, s_prof_idle;
 __attribute__((weak)) uint32_t xl_func_start(int id);
+/* generated code compiled with profile marks (the PC-built code): the profile
+ * is on unless R3V_PROFILE=0; its numbers are gk_func_table indices */
+void gc_prof_enable(int n) {
+    const char *pe = getenv("R3V_PROFILE");
+    if (gc_prof_counts || (pe && atoi(pe) == 0) || n <= 0) return;
+    gc_prof_counts = (uint32_t *)calloc((size_t)n + 16, 4);
+    if (gc_prof_counts) gc_prof_n = n;
+}
+static uint32_t prof_name(int id) {
+    uint32_t a = xl_func_start ? xl_func_start(id) : 0;      /* translated code */
+    if (!a && id >= 0 && (uint32_t)id < gk_func_count) a = gk_func_table[id].addr;
+    return a;
+}
 void gc_prof_report(void) {
     if (!gc_prof_counts || s_prof_total < 200) return;
     int top[14], nt = 0;
@@ -1735,7 +1748,7 @@ void gc_prof_report(void) {
     static const char *cat[PROF_NCAT] = { "[interrupt checks]", "[pipe flushes]", "[hardware registers]", "[indirect call lookups]" };
     for (int j = 0; j < nt && o < 440; j++) {
         if (top[j] >= gc_prof_n) o += snprintf(line + o, sizeof line - (size_t)o, " %s %.1f%%", cat[top[j] - gc_prof_n], 100.0 * gc_prof_counts[top[j]] / s_prof_total);
-        else o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %.1f%%", (unsigned)(xl_func_start ? xl_func_start(top[j]) : 0),
+        else o += snprintf(line + o, sizeof line - (size_t)o, " f%08X %.1f%%", (unsigned)prof_name(top[j]),
                            100.0 * gc_prof_counts[top[j]] / s_prof_total);
     }
     host_log("%s", line);

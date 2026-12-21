@@ -1404,3 +1404,33 @@ Level 1's generated code makes a 14.6 MB file with 12.4 MB of code, 176K relocat
 and 47 runtime names. Under qemu-arm (ARM Linux cross compiler) it loads in 29 ms, and
 frames 0-1050 are the same as the GCC build's except the fades at 850 and 950, which
 depend on real time (they also differ between two runs of the same build).
+
+## Round twenty-two: the code file on the Vita (device log 772369c9)
+
+The code file loaded (13010 KB of code, 179145 relocations, 45 runtime links, 4.9 s
+from the memory card) and ran. Per game frame, against the PC-built VPK of December 13
+(log ca670548):
+
+| scene | build | fps | game thread | GX thread |
+|---|---|---|---|---|
+| menu, ~1000 vertices | December, PC-built | 28.7 | 24 ms | 11 ms |
+| | code file | 29.4 | 21 ms | 11 ms |
+| level 1, 45-60K vertices | December, PC-built | 22.7 | 43 ms | 34 ms |
+| | code file | 17.8 | 54 ms | 46 ms |
+| | translator (f74ed175) | 14.6 | 64 ms | 44 ms |
+
+The level rows are not the same scenes: this session drew 27% more primitives and 21%
+more draw calls a frame (326 against 256, 185 against 153), and both threads' costs
+grew with them. Rows of similar size (about 55K vertices, 290 primitives, 160 draw
+calls) give 17.7 fps against 20.5. All three cores are busy: the game thread really ran
+95% of the time, the GX thread 80-93%, and core 2 (sound and vertex worker) about 60%.
+
+The translator's time profile was flat, so there are no few functions to replace that
+would make the game much faster; and the code compiled by GCC has no profile at all.
+The generator now writes profile marks (`GK_PM(n)`: the function's index in
+`gk_func_table`, stored at guest RAM base - 40 at each entry and after each call that
+returns; two instructions) and `gk_gen_marks` in the table; with them, a code file or a
+personal build turns the time profile on (`gc_prof_enable`), and names come from
+`gk_func_table`. The loop samples name the code file's functions (`xl_module.c` keeps
+its `f_XXXXXXXX` symbols by address). Marks change only the generated code, not
+`gekko.h`, so files made before keep loading, without a profile.

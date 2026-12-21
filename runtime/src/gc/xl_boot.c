@@ -254,8 +254,10 @@ static uint32_t s_code_base;
 static uint32_t *s_fn_host, s_fn_end;      /* the functions' C entries in code order; the end of their code */
 static int *s_fn_order;                     /* function index of each s_fn_host entry */
 uint32_t xl_func_start(int id) { return id >= 0 && id < S.ana.nfuncs ? S.ana.funcs[id].start : 0; }
+uint32_t xl_module_guest_of_host(uintptr_t pc);
 uint32_t xl_guest_of_host(uintptr_t pc) {
-    if (!s_fn_host || pc < s_fn_host[0] || pc >= s_fn_end) return 0;
+    if (!s_fn_host) return xl_module_guest_of_host(pc);      /* the game code file's code */
+    if (pc < s_fn_host[0] || pc >= s_fn_end) return 0;
     int lo = 0, hi = S.ana.nfuncs - 1;
     while (lo < hi) { int mid = (lo + hi + 1) / 2; if (s_fn_host[mid] <= pc) lo = mid; else hi = mid - 1; }
     return S.ana.funcs[s_fn_order[lo]].start;

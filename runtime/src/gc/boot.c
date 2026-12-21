@@ -264,6 +264,13 @@ void gc_run(void) {
     CPU *c = gc_main_cpu();
     gk_func entry = gk_lookup(gk_image_entry);
     if (!entry) host_fatal("no recompiled function at the entry point");
+#ifndef R3V_XLATE
+    {   /* generated code with profile marks: the time profile in the log */
+        extern const uint32_t gk_gen_marks __attribute__((weak));
+        void gc_prof_enable(int n);
+        if (&gk_gen_marks && gk_gen_marks) gc_prof_enable((int)gk_func_count);
+    }
+#endif
     host_game_thread_setup();
     entry(c);
     host_log("guest main returned");
