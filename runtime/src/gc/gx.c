@@ -61,6 +61,8 @@ static int s_gl;                            /* GPU renderer active (gx_gl.inc) *
 static int gl_xf_active(void);
 static int gl_xf_checking(void);
 static void gl_xf_write(void);
+static int s_pcopy_n;                       /* copies to texture still to be made (gx_gl.inc) */
+static void gl_copies_before_draw(void);
 #else
 #define s_gl 0
 #endif
@@ -1000,7 +1002,21 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
     if (s_null_gx < 0) s_null_gx = getenv("R3V_NULL_GX") && atoi(getenv("R3V_NULL_GX"));
     if (s_null_gx || s_fskip_on) { gx_vertices += (uint32_t)count; return; }
     if (s_cap_state) gx_capture(prim, vat, data, count);
-    static int slow = -1;                    /* R3V_GX_SLOW=us: busy-wait per primitive (simulates a slow GPU path) */
+#ifdef R3V_HAVE_GL
+    if (s_gl && s_pcopy_n) gl_copies_before_draw();
+#endif
+#ifndef __vita__
+    {   /* R3V_DRAW_LOG=frame:file (analysis): every draw of that frame, one line each */
+        static int at = -2; static FILE *f;
+        if (at == -2) { const char *e = getenv("R3V_DRAW_LOG"); at = -1; if (e && strchr(e, ':')) { at = atoi(e); f = fopen(strchr(e, ':') + 1, "w"); } }
+        if (f && (int)gx_frame_count == at)
+            fprintf(f, "%d %d %d %08x %08x %u %u %08x\n", prim, vat, count, (unsigned)(s_cp[0xA0] & 0x03FFFFFF),
+                    (unsigned)(((s_bp[0x94] & 0xFFFFFF) << 5) & 0x01FFFFFF), (unsigned)(s_cp[0x30] & 0x3F),
+                    (unsigned)((s_bp[0x00] >> 10) & 15) + 1, (unsigned)(s_cp[0x50] | 0));
+        else if (f && (int)gx_frame_count > at) { fclose(f); f = NULL; }
+    }
+#endif
+    static int slow = -1;                   /* R3V_GX_SLOW=us: busy-wait per primitive (simulates a slow GPU path) */
     if (slow < 0) slow = getenv("R3V_GX_SLOW") ? atoi(getenv("R3V_GX_SLOW")) : 0;
     if (slow) { uint64_t t = host_time_us(); while (host_time_us() - t < (uint64_t)slow) { } }
     static svtx vs[65536 / 4];
@@ -1326,6 +1342,16 @@ void gx_perf_report(void) {
                  (double)(gx_bp_writes - bw_last) / frames, (double)(gx_bp_same - bs_last) / frames, (double)(gx_efb_copies - ec_last) / frames,
                  100.0 * (double)(gx_vwork_us - vw_last) / dt);
     pr_lastn = gx_prims; bw_last = gx_bp_writes; bs_last = gx_bp_same; vw_last = gx_vwork_us; pj_last = gx_par_jobs; ec_last = gx_efb_copies;
+#ifdef R3V_HAVE_GL
+    {   extern uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;
+        static uint32_t cd_last, cr_last, cu_last, co_last, cw_last;
+        if (frames > 0 && gx_copies_deferred != cd_last)
+            host_log("perf:   small copies made later: %.1f per frame, in %.1f groups (%.1f for a draw over their area, %.1f for a draw that used one, %.1f for a copy from the same area)",
+                     (double)(gx_copies_deferred - cd_last) / frames, (double)(gx_copy_runs - cr_last) / frames,
+                     (double)(gx_copy_runs_draw - cw_last) / frames, (double)(gx_copy_runs_use - cu_last) / frames,
+                     (double)(gx_copy_runs_overlap - co_last) / frames);
+        cd_last = gx_copies_deferred; cr_last = gx_copy_runs; cu_last = gx_copy_runs_use; co_last = gx_copy_runs_overlap; cw_last = gx_copy_runs_draw; }
+#endif
     extern uint32_t gk_lc_access, gk_lc_dma_bytes;
     static uint32_t lc_last, lcd_last;
     extern uint32_t gk_cp_reads, gk_pe_reads, gk_idle_calls, gk_gp_writes;
@@ -1452,7 +1478,7 @@ static void efb_copy(uint32_t v) {
             }
         } else {
             int fmt = (int)(((v >> 4) & 7) | ((v >> 3) & 1) << 3);
-            gl_copy_to_texture(dst, x0, y0, w, h, fmt, (int)((v >> 9) & 1), (int)((v >> 15) & 1));
+            gl_copy_to_texture(dst, x0, y0, w, h, fmt, (int)((v >> 9) & 1), (int)((v >> 15) & 1), (int)((v >> 11) & 1));
         }
         if (v & (1u << 11)) gl_clear_rect(x0, y0, w, h);
         return;
@@ -1565,6 +1591,18 @@ static void load_xf(uint32_t addr, int n, const uint8_t *p) {
         uint32_t v = (uint32_t)p[4 * i] << 24 | p[4 * i + 1] << 16 | p[4 * i + 2] << 8 | p[4 * i + 3];
         if (a < 0x1100) s_xf[a] = v;
     }
+#ifndef __vita__
+    if (addr <= 0x1026 && addr + (uint32_t)n > 0x1020) {    /* R3V_PROJ_LOG=1 (analysis): each new near/far of a perspective */
+        static int on = -1, nseen; static uint32_t seen[64];
+        if (on < 0) on = getenv("R3V_PROJ_LOG") != NULL;
+        if (on && s_xf[0x1026] == 0 && nseen < 64) {
+            float p4 = xf_f(0x1024), p5 = xf_f(0x1025);
+            uint32_t key = s_xf[0x1024] ^ (s_xf[0x1025] * 2654435761u);
+            int k = 0; while (k < nseen && seen[k] != key) k++;
+            if (k == nseen && p4 != 0.f && p4 != 1.f) { seen[nseen++] = key; host_log("projection: near %g far %g (%08x %08x)", p5 / (p4 - 1.f), p5 / p4, (unsigned)s_xf[0x1024], (unsigned)s_xf[0x1025]); }
+        }
+    }
+#endif
 }
 
 static void load_indexed(int arr, uint32_t v) {
@@ -1731,6 +1769,13 @@ void gx_replay(const char *path) {
     fclose(f); free(buf);
     host_log("replayed %d chunks, %llu bytes, %u vertices, %u EFB copies", chunks, (unsigned long long)bytes,
              (unsigned)gx_vertices, (unsigned)gx_efb_copies);
+#ifdef R3V_HAVE_GL
+    {   extern uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;
+        if (gx_copies_deferred)
+            host_log("copies made later: %u, in %u groups (%u for a draw over their area, %u for a draw that used one, %u for a copy from the same area)",
+                     (unsigned)gx_copies_deferred, (unsigned)gx_copy_runs, (unsigned)gx_copy_runs_draw, (unsigned)gx_copy_runs_use,
+                     (unsigned)gx_copy_runs_overlap); }
+#endif
 }
 
 /* ============================================================ GX thread

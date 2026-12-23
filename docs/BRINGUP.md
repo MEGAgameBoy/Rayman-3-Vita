@@ -1434,3 +1434,60 @@ personal build turns the time profile on (`gc_prof_enable`), and names come from
 `gk_func_table`. The loop samples name the code file's functions (`xl_module.c` keeps
 its `f_XXXXXXXX` symbols by address). Marks change only the generated code, not
 `gekko.h`, so files made before keep loading, without a profile.
+
+## Round twenty-three: 60 copies a frame (device log ded33a7a)
+
+This session went past the area of the earlier logs, into one where the game makes
+about 60 copies of 16x16 parts of the picture to textures every frame (none in any
+earlier log, none in level 1 under qemu). There it ran at 7-9 fps: the GX thread was
+busy 95% (110 ms per frame) with only 37-54K vertices, its GL calls 16% of that, and
+the game thread spent 55-63% of its time in `[hardware registers]`, which is the PE
+token read: the game waits for draw-sync tokens, and the wait sleeps while the GX
+thread is busy. So the game was waiting for the GX thread, and the GX thread for the
+copies.
+
+On the Vita's GPU a copy of the EFB is three scenes: the EFB's scene ends (its colour
+and depth go out to memory), a scene draws the copy, and a new EFB scene reads colour
+and depth back in. And vitaGL gives the framebuffers' render targets one scene per
+frame, so each new scene on a target waited for the GPU to finish the one before: the
+GX thread and the GPU took turns. Two changes:
+
+- **Copies made later** (`R3V_DEFER_COPIES`, default 1). A copy of at most 128x128
+  that does not clear the EFB is remembered; the waiting copies are all made together
+  before a draw that uses one of them as a texture, before a draw that could draw over
+  the area they copy (its viewport and scissor rectangle), before a copy from an area
+  that overlaps one of theirs, before any other copy or clear, and before the copy to
+  the XFB (which ends the EFB's scene anyway). That gives the same pictures as copies
+  made at once. `R3V_DEFER_COPIES=2` also lets them wait past draws over their area:
+  faster when the game draws between copies, but a copy can then contain what was
+  drawn after it. `0` makes every copy at once, as before. The log says how the copies
+  were grouped: `small copies made later: N per frame, in G groups (...)`.
+- **Scenes per frame** (`R3V_RT_SCENES`, default 8, vitaGL's maximum; 1 is vitaGL's
+  default): `vglSetupRenderTargetScenesNum(1, n)` before `vglInitExtended`.
+
+`tests/gxcopies` checks the first: a made-up GX stream (`make_stream.py`, nothing from
+the game) with a copy drawn with afterwards, the same corner of the EFB drawn and
+copied three times, and a copy nothing uses, replayed by the desktop GL build with
+each setting (`run.py build/r3vita_headless`). 0 and 1 give the same frames; 2 gives
+the corner's first copy the last colour drawn there, as expected. In that stream every
+draw covers the whole screen, so with 1 every copy is made on its own; how the game's
+copies group will show in the next log.
+
+**Performance mods: what the level data allows.** Desktop analysis builds now have
+`R3V_RAM_DUMP=frame[+count]:file` (main RAM after a frame), `R3V_DRAW_LOG=frame:file`
+(one line per draw: primitive, vertex format, count, position array, texture) and
+`R3V_PROJ_LOG=1` (near and far of each perspective projection).
+
+- Level of detail: OpenSpace's visual sets can hold several models with switch
+  distances (Raymap: count at +4, distances at +8, models at +12). A scan of level 1's
+  memory under qemu found none with more than one: this game's level 1 has no lower
+  detail models to switch to, so a "LOD bias" setting has nothing to act on.
+- Draw distance: the perspective projection's far plane is 10000 (near 0.25); objects
+  are not dropped by the far plane, so lowering it would not draw less. What the game
+  draws is chosen by its own visibility (sectors and their lists of visible
+  neighbours, object by object), which is where a draw-distance or culling setting
+  would have to act.
+- One level 1 frame (desktop run): 149 draws, 43.7K vertices from 28 position arrays.
+  Two arrays in the level's static data give about 7K; the rest come from arrays in
+  the heap (characters and objects, several drawn in 6 or 30 parts), the largest two
+  draws being 7409 and 5514 vertices.

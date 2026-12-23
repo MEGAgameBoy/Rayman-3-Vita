@@ -650,10 +650,17 @@ static tev_prog *tev_program(void) {
 /* ------------------------------------------------------------ textures */
 
 /* EFB copies to texture live only on the GPU: looked up by address first. */
-typedef struct { uint32_t addr, w, h, fmt; GLuint tex; uint32_t gen; uint16_t wrap; } efb_tex;
-#define EFB_TEXS 32
+typedef struct { uint32_t addr, w, h, fmt; GLuint tex; uint32_t gen; uint16_t wrap; uint8_t pending, sized; } efb_tex;
+#define EFB_TEXS 96
 static efb_tex s_efbtex[EFB_TEXS];
 static int s_efbtex_next;
+/* copies to texture made later (see gl_run_copies) */
+typedef struct { int e; int x0, y0, w, h; float u0, v0, u1, v1; int mode, alloc; } pend_copy;
+static pend_copy s_pcopy[EFB_TEXS];
+static int s_pcopy_n;
+static void gl_run_copies(int why);
+static void gl_copies_for_map(int m);
+static void gl_copies_before_draw(void);
 
 static GLuint gl_texture_for(int map, int *w, int *h, uint16_t **wrap) {
     static const uint8_t img0[8] = { 0x88, 0x89, 0x8A, 0x8B, 0xA8, 0xA9, 0xAA, 0xAB };
@@ -1364,16 +1371,18 @@ static void gl_tev_uniforms(tev_prog *p);
 
 /* sets up program, uniforms, textures and fixed-function state for a batch */
 static void gl_begin_batch(int ntex) {
-    gl_bind_efb();
-    tev_prog *p = tev_program();
-    if (G.prog != p->prog) { glUseProgram(p->prog); G.prog = p->prog; }
-    gl_tev_uniforms(p);
     uint32_t gm = s_bp[0x00];
     int nst = (int)((gm >> 10) & 15) + 1, maps = 0;
     for (int s = 0; s < nst; s++) {
         uint32_t o = (s_bp[0x28 + s / 2] >> ((s & 1) * 12)) & 0xFFF;
         if ((o >> 6) & 1) maps |= 1 << (o & 7);
     }
+    if (s_pcopy_n)                                       /* a texture of this batch is a copy still to be made */
+        for (int m = 0; m < 8 && s_pcopy_n; m++) if (maps & (1 << m)) gl_copies_for_map(m);
+    gl_bind_efb();
+    tev_prog *p = tev_program();
+    if (G.prog != p->prog) { glUseProgram(p->prog); G.prog = p->prog; }
+    gl_tev_uniforms(p);
     for (int m = 0; m < 8; m++) if (maps & (1 << m)) {
         int w = 0, h = 0;
         uint16_t *wrap = NULL;
@@ -1888,6 +1897,7 @@ static void gl_quad(GLuint tex, float u0, float v0, float u1, float v1, int mode
 /* ------------------------------------------------------------ EFB copies */
 
 static void gl_clear_rect(int x0, int y0, int w, int h) {
+    gl_run_copies(0);
     gls_reset();
     gl_flush();
     s_gl_dirty = 1;
@@ -1936,46 +1946,150 @@ static void gl_bind_copy_target(GLuint tex, int w, int h) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 }
 
-/* to a texture the game will sample: kept on the GPU, keyed by address */
-uint32_t gx_efb_copies;                 /* stats: EFB copies to textures */
-static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int fmt, int half, int intensity) {
+/* Copies made later (R3V_DEFER_COPIES, default 1). On the Vita's GPU a copy of
+ * the EFB means ending the EFB's scene (its colour and depth written out to
+ * memory), a scene for the copy, and a new EFB scene that reads them back in.
+ * One area of the game makes about 60 small copies (16x16) per frame: 60 of
+ * those round trips took the GX thread to 110 ms per frame and the game,
+ * which waits for the GX thread, to 7-9 fps (device log of round 23). Small
+ * copies are now remembered and all made together, from the EFB as it is
+ * then: when a draw is about to use one of them as a texture, before a copy
+ * whose source overlaps one of theirs (the same corner of the EFB used over
+ * and over), before any other copy or clear, and at the end of the frame (the
+ * copy to the XFB ends the EFB's scene anyway). Copies that clear the EFB are
+ * made at once, as before. */
+#define DEFER_MAX_PIXELS (128 * 128)
+static int s_defer_on = -1, s_defer_any;
+uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;     /* stats */
+
+static void gl_run_copies(int why) {
+    if (!s_pcopy_n) return;
     gls_reset();
-    gx_efb_copies++;
     gl_flush();
     s_gl_dirty = 1;
+    int n = s_pcopy_n;
+    s_pcopy_n = 0;                                       /* (presenting, below, runs copies too) */
+    for (int i = 0; i < n; i++) {
+        pend_copy *p = &s_pcopy[i];
+        efb_tex *e = &s_efbtex[p->e];
+        int pw = (int)e->w * s_gl_scale, ph = (int)e->h * s_gl_scale;
+        if (p->alloc) {
+            glBindTexture(GL_TEXTURE_2D, e->tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        }
+        gl_bind_copy_target(e->tex, pw, ph);
+        glViewport(0, 0, pw, ph);
+        gl_quad(s_efb_tex, p->u0, p->v0, p->u1, p->v1, p->mode);
+        e->wrap = 0xFFFF;
+        e->pending = 0;
+    }
+    gx_copy_runs++;
+    if (why == 1) gx_copy_runs_use++;
+    if (why == 2) gx_copy_runs_overlap++;
+    if (why == 3) gx_copy_runs_draw++;
+    gls_reset();
+    gl_bind_efb();
+    gl_check("copies made later");
+    if (++s_copies_since_swap > 48) gl_force_frame_end();
+}
+
+/* A draw is coming: waiting copies whose source it may draw over are made
+ * first (R3V_DEFER_COPIES=1). Where it may draw: the viewport and the scissor
+ * rectangle. With R3V_DEFER_COPIES=2 they wait anyway (faster when the game
+ * draws between copies; an effect can then show what was drawn after it). */
+static void gl_copies_before_draw(void) {
+    if (s_defer_on != 1) return;
+    float wd = xf_f(0x101A), ht = xf_f(0x101B), xo = xf_f(0x101D) - 342.f, yo = xf_f(0x101E) - 342.f;
+    if (wd < 0) wd = -wd;
+    if (ht < 0) ht = -ht;
+    int vx0 = (int)(xo - wd), vx1 = (int)(xo + wd) + 1, vy0 = (int)(yo - ht), vy1 = (int)(yo + ht) + 1;
+    int sx0 = (int)(s_bp[0x20] >> 12 & 0x7FF) - 342, sy0 = (int)(s_bp[0x20] & 0x7FF) - 342;
+    int sx1 = (int)(s_bp[0x21] >> 12 & 0x7FF) - 342 + 1, sy1 = (int)(s_bp[0x21] & 0x7FF) - 342 + 1;
+    if (sx1 <= sx0 || (s_bp[0x21] == 0 && s_bp[0x20] == 0)) { sx0 = 0; sy0 = 0; sx1 = EFB_W; sy1 = EFB_H; }
+    int x0 = vx0 > sx0 ? vx0 : sx0, x1 = vx1 < sx1 ? vx1 : sx1, y0 = vy0 > sy0 ? vy0 : sy0, y1 = vy1 < sy1 ? vy1 : sy1;
+    for (int i = 0; i < s_pcopy_n; i++) {
+        pend_copy *p = &s_pcopy[i];
+        if (x0 < p->x0 + p->w && p->x0 < x1 && y0 < p->y0 + p->h && p->y0 < y1) { gl_run_copies(3); return; }
+    }
+}
+
+/* a batch is about to sample texture map m: a copy still waiting for it is made first */
+static void gl_copies_for_map(int m) {
+    static const uint8_t img0[8] = { 0x88, 0x89, 0x8A, 0x8B, 0xA8, 0xA9, 0xAA, 0xAB };
+    static const uint8_t img3[8] = { 0x94, 0x95, 0x96, 0x97, 0xB4, 0xB5, 0xB6, 0xB7 };
+    uint32_t i0 = s_bp[img0[m]];
+    uint32_t addr = ((s_bp[img3[m]] & 0xFFFFFF) << 5) & 0x01FFFFFF;
+    uint32_t tw = (i0 & 0x3FF) + 1, th = ((i0 >> 10) & 0x3FF) + 1;
+    for (int i = 0; i < s_pcopy_n; i++) {
+        efb_tex *e = &s_efbtex[s_pcopy[i].e];
+        if (e->addr == addr && e->w == tw && e->h == th) { gl_run_copies(1); return; }
+    }
+}
+
+/* to a texture the game will sample: kept on the GPU, keyed by address */
+uint32_t gx_efb_copies;                 /* stats: EFB copies to textures */
+static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int fmt, int half, int intensity, int clear) {
+    gx_efb_copies++;
     dst &= 0x01FFFFE0u;
     int tw = half ? w / 2 : w, th = half ? h / 2 : h;
     if (tw < 1 || th < 1) return;
-    efb_tex *e = NULL;
-    for (int i = 0; i < EFB_TEXS; i++) if (s_efbtex[i].tex && s_efbtex[i].addr == dst) e = &s_efbtex[i];
-    if (!e) { e = &s_efbtex[s_efbtex_next]; s_efbtex_next = (s_efbtex_next + 1) % EFB_TEXS; }
-    if (!e->tex) glGenTextures(1, &e->tex);
-    glBindTexture(GL_TEXTURE_2D, e->tex);
-    if (e->w != (uint32_t)tw || e->h != (uint32_t)th || e->addr != dst) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw * s_gl_scale, th * s_gl_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    }
-    e->addr = dst; e->w = (uint32_t)tw; e->h = (uint32_t)th; e->fmt = (uint32_t)fmt;
     /* conversion pass: EFB region -> texture (intensity formats, opaque formats) */
     /* copy formats: 0 R4/I4, 1 R8/I8, 2 RA4/IA4, 3 RA8/IA8 (intensity with bit 15
      * of the copy register, raw channels without), 4 RGB565, 5 RGB5A3, 6 RGBA8,
      * 7 A8, 8 R8, 9 G8, 10 B8, 11 RG8, 12 GB8 */
     static const signed char raw_mode[16] = { 4, 4, 10, 10, 3, 0, 0, 7, 4, 5, 6, 8, 9, 0, 0, 0 };
-    {   /* each kind of copy once in the log (diagnostics from device logs) */
-        static uint32_t seen[32]; static int nseen;
-        uint32_t key = (uint32_t)fmt | (uint32_t)intensity << 4 | (uint32_t)half << 5 | (s_bp[0x43] & 7) << 6 | (uint32_t)tw << 9 | (uint32_t)th << 20;
-        int k = 0; while (k < nseen && seen[k] != key) k++;
-        if (k == nseen && nseen < 32) {
-            seen[nseen++] = key;
-            host_log("GX: EFB copy to texture %dx%d%s, format %d%s, EFB pixel format %u%s", tw, th, half ? " (half size)" : "", fmt,
-                     intensity ? " (intensity)" : "", (unsigned)(s_bp[0x43] & 7), (s_bp[0x43] & 7) == 3 ? " (depth copy: not supported)" : "");
-        }
-    }
     int mode = raw_mode[fmt & 15];
     if (intensity && fmt <= 1) mode = 1;
     else if (intensity && fmt <= 3) mode = 2;
+    float u0 = (float)x0 / EFB_W, u1 = (float)(x0 + w) / EFB_W, v0 = (float)y0 / EFB_H, v1 = (float)(y0 + h) / EFB_H;
+    if (s_defer_on < 0) {
+        const char *d = getenv("R3V_DEFER_COPIES");
+        s_defer_on = d ? atoi(d) : 1;
+#ifndef __vita__
+        s_defer_any = getenv("R3V_DEFER_ANY") && atoi(getenv("R3V_DEFER_ANY"));   /* tests: copies of any size wait */
+        if (getenv("R3V_DUMP_COPIES") && atoi(getenv("R3V_DUMP_COPIES"))) s_defer_on = 0;
+#endif
+    }
+    if (s_defer_on && !clear && (tw * th <= DEFER_MAX_PIXELS || s_defer_any)) {
+        /* the same EFB area as a waiting copy: what is there now was drawn for this one */
+        for (int i = 0; i < s_pcopy_n; i++) {
+            pend_copy *p = &s_pcopy[i];
+            if (x0 < p->x0 + p->w && p->x0 < x0 + w && y0 < p->y0 + p->h && p->y0 < y0 + h) { gl_run_copies(2); break; }
+        }
+        efb_tex *e = NULL;
+        for (int i = 0; i < EFB_TEXS; i++) if (s_efbtex[i].tex && s_efbtex[i].addr == dst) e = &s_efbtex[i];
+        if (e && e->pending) gl_run_copies(0);           /* (a second copy to the same place before the first was used) */
+        if (!e) {
+            e = &s_efbtex[s_efbtex_next];
+            if (e->pending) gl_run_copies(0);            /* the slot is taken by a waiting copy */
+            s_efbtex_next = (s_efbtex_next + 1) % EFB_TEXS;
+        }
+        if (!e->tex) glGenTextures(1, &e->tex);
+        pend_copy *p = &s_pcopy[s_pcopy_n++];
+        p->e = (int)(e - s_efbtex);
+        p->x0 = x0; p->y0 = y0; p->w = w; p->h = h;
+        p->u0 = u0; p->v0 = v0; p->u1 = u1; p->v1 = v1; p->mode = mode;
+        p->alloc = e->w != (uint32_t)tw || e->h != (uint32_t)th || e->addr != dst || !e->sized;
+        e->addr = dst; e->w = (uint32_t)tw; e->h = (uint32_t)th; e->fmt = (uint32_t)fmt;
+        e->pending = 1; e->sized = 1;
+        gx_copies_deferred++;
+        goto log_kind;
+    }
+    gl_run_copies(0);
+    gls_reset();
+    gl_flush();
+    s_gl_dirty = 1;
+    efb_tex *e = NULL;
+    for (int i = 0; i < EFB_TEXS; i++) if (s_efbtex[i].tex && s_efbtex[i].addr == dst) e = &s_efbtex[i];
+    if (!e) { e = &s_efbtex[s_efbtex_next]; s_efbtex_next = (s_efbtex_next + 1) % EFB_TEXS; }
+    if (!e->tex) glGenTextures(1, &e->tex);
+    glBindTexture(GL_TEXTURE_2D, e->tex);
+    if (e->w != (uint32_t)tw || e->h != (uint32_t)th || e->addr != dst || !e->sized) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw * s_gl_scale, th * s_gl_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    }
+    e->addr = dst; e->w = (uint32_t)tw; e->h = (uint32_t)th; e->fmt = (uint32_t)fmt; e->sized = 1;
     gl_bind_copy_target(e->tex, tw * s_gl_scale, th * s_gl_scale);
     glViewport(0, 0, tw * s_gl_scale, th * s_gl_scale);
-    float u0 = (float)x0 / EFB_W, u1 = (float)(x0 + w) / EFB_W, v0 = (float)y0 / EFB_H, v1 = (float)(y0 + h) / EFB_H;
     gl_quad(s_efb_tex, u0, v0, u1, v1, mode);
     e->wrap = 0xFFFF;                                     /* sampler state set at first use */
 #ifndef __vita__
@@ -2007,6 +2121,17 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
     gl_bind_efb();
     gl_check("copy to texture");
     if (++s_copies_since_swap > 48) gl_force_frame_end();
+log_kind:
+    {   /* each kind of copy once in the log (diagnostics from device logs) */
+        static uint32_t seen[32]; static int nseen;
+        uint32_t key = (uint32_t)fmt | (uint32_t)intensity << 4 | (uint32_t)half << 5 | (s_bp[0x43] & 7) << 6 | (uint32_t)tw << 9 | (uint32_t)th << 20;
+        int k = 0; while (k < nseen && seen[k] != key) k++;
+        if (k == nseen && nseen < 32) {
+            seen[nseen++] = key;
+            host_log("GX: EFB copy to texture %dx%d%s, format %d%s, EFB pixel format %u%s", tw, th, half ? " (half size)" : "", fmt,
+                     intensity ? " (intensity)" : "", (unsigned)(s_bp[0x43] & 7), (s_bp[0x43] & 7) == 3 ? " (depth copy: not supported)" : "");
+        }
+    }
 }
 
 /* XFB slots on the GPU: a texture per copied frame buffer */
@@ -2016,6 +2141,7 @@ static int s_xfb_glw[XFB_SLOTS], s_xfb_glh[XFB_SLOTS];
 
 /* drawn with a quad (not glCopyTexImage2D): stays on the GPU everywhere */
 static void gl_copy_to_xfb(int slot, int x0, int y0, int w, int h) {
+    gl_run_copies(0);
     gls_reset();
     gl_flush();
     s_gl_dirty = 1;
@@ -2045,6 +2171,7 @@ static int s_last_w, s_last_h;
 uint32_t gx_forced_frames;              /* stats: frames presented again to let vitaGL free memory */
 static void gl_frame_ended(void);
 static void gl_present_texture(GLuint tex, int w, int h) {
+    gl_run_copies(0);
     int ph = gx_phase;
     gx_phase = 4;
     gls_reset();

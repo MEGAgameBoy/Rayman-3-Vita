@@ -249,6 +249,7 @@ python3 tests/ps_tests.py                # decoder cross-checks + paired singles
 python3 tests/gcdemo/run.py              # runtime end to end (frames checked)
 python3 tests/gcthreads/run.py           # guest thread switching
 python3 tests/gccard/run.py              # memory card protocol
+python3 tests/gxcopies/run.py build/r3vita_headless   # EFB copies made later (desktop GL build)
 ```
 
 ## Roadmap to playable

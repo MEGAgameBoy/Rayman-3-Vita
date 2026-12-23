@@ -147,6 +147,21 @@ static void frame_done(int w, int h) {
     uint64_t now = host_time_us();
     if (!t0) t0 = now;
     host_log("frame %d presented (%dx%d) at %.3f s", s_frames, w, h, (double)(now - t0) / 1e6);
+    {   /* R3V_RAM_DUMP=frame[+count]:file (analysis runs): main RAM after that frame
+         * (and the next count-1 frames, as file.N) */
+        static int at = -2, cnt = 1; static const char *path;
+        if (at == -2) {
+            const char *e = getenv("R3V_RAM_DUMP"); at = -1;
+            if (e && strchr(e, ':')) { at = atoi(e); if (strchr(e, '+') && strchr(e, '+') < strchr(e, ':')) cnt = atoi(strchr(e, '+') + 1); path = strchr(e, ':') + 1; }
+        }
+        if (at >= 0 && s_frames >= at && s_frames < at + cnt) {
+            extern uint8_t *gk_mem;
+            char name[512];
+            if (cnt > 1) snprintf(name, sizeof name, "%s.%d", path, s_frames - at); else snprintf(name, sizeof name, "%s", path);
+            FILE *f = fopen(name, "wb");
+            if (f) { fwrite(gk_mem, 1, 0x01800000u, f); fclose(f); host_log("RAM written to %s", name); }
+        }
+    }
     if (++s_frames >= s_max_frames) { fflush(stderr); exit(0); }
     prof_frame(s_frames);
     extern void xl_prof_frame(int frame) __attribute__((weak));

@@ -103,6 +103,20 @@ int host_gl_init(void) {
     sceIoMkdir(cache, 0777);                             /* compiled shaders, reused across runs */
     vglSetShaderCachePath(cache);
     host_log("shaders: %s precision, cache %s", fast ? "fast (reduced)" : "full", cache);
+    /* Scenes per frame for the framebuffers' render targets (R3V_RT_SCENES, 1 to
+     * 8, default 8; vitaGL's default is 1). Every copy of the EFB ends the EFB's
+     * scene and starts two more (the copy, then the EFB again); with one scene
+     * per frame each new scene on a render target waited for the GPU to finish
+     * the one before, so the GX thread and the GPU took turns instead of
+     * working side by side (the 60 small copies per frame of round 23's log). */
+    {
+        const char *e = getenv("R3V_RT_SCENES");
+        int n = e ? atoi(e) : 8;
+        if (n < 1) n = 1;
+        if (n > 8) n = 8;
+        vglSetupRenderTargetScenesNum(1, (uint8_t)n);
+        host_log("render targets: %d scenes per frame for framebuffers", n);
+    }
     /* vglInitExtended's result only says whether it had to lower the resolution
      * (GL_TRUE = fallback), not whether it worked */
     if (vglInitExtended(0, FB_W, FB_H, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE))
@@ -629,6 +643,15 @@ static const char k_config_template[] =
     "# frame, so where that is the limit (most heavy scenes) it shows fewer frames\n"
     "# without making the game faster\n"
     "#R3V_FRAMESKIP=auto\n"
+    "\n"
+    "# Small copies of the picture (some areas make about 60 per frame) made all\n"
+    "# together instead of one by one, each of which stalled the graphics.\n"
+    "# 0 = one by one, as before (if an effect looks wrong with this)\n"
+    "#R3V_DEFER_COPIES=0\n"
+    "\n"
+    "# Scenes per frame the GPU may queue for each picture buffer (1 to 8): more\n"
+    "# lets the graphics thread go on while the GPU finishes copies of the picture\n"
+    "#R3V_RT_SCENES=8\n"
     "\n"
     "# Debug view (for finding rendering problems):\n"
     "# 0 normal, 1 no fog, 2 vertex colour only, 3 texture only, 4 white, 5 no depth test\n"
