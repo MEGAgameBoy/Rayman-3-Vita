@@ -812,12 +812,15 @@ static uint32_t vw_post(int n) {
 
 static void vw_init(void) {
     const char *e = getenv("R3V_WORKERS");
-    s_vw_n = e ? atoi(e) : s_gxt_on ? 1 : 2;     /* cores 1 and 2, or core 2 beside the GX thread */
+    /* cores 1 and 2, or core 2 beside the GX thread; with the fourth core open
+     * (host_core3_open), a second one there */
+    int c3 = s_gxt_on && host_core3_open();
+    s_vw_n = e ? atoi(e) : s_gxt_on ? 1 + c3 : 2;
     if (s_vw_n < 0) s_vw_n = 0;
     if (s_vw_n > VW_MAX) s_vw_n = VW_MAX;
     for (int w = 0; w < s_vw_n; w++) {
         s_vw_wake[w] = host_sema_create(0);
-        host_helper_create(vw_main, (void *)(intptr_t)w, 64 * 1024, s_gxt_on ? 2 : 1 + w % 2);
+        host_helper_create(vw_main, (void *)(intptr_t)w, 64 * 1024, s_gxt_on ? (c3 && w % 2 ? 3 : 2) : 1 + w % 2);
     }
     if (!s_vw_n) { host_log("vertex workers: 0"); return; }
     /* empty pieces that only the workers take: checks the hand-off and times it,

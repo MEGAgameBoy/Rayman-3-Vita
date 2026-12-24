@@ -8,6 +8,7 @@ R3V_GXREPLAY. Two frames, each with:
   - the same corner of the EFB used three times: a coloured square drawn, then
     copied, three times over (red, green, blue), and the three copies drawn
     side by side afterwards;
+  - one area copied twice in a row with nothing drawn in between, both drawn with;
   - a 16x16 copy that nothing draws with;
   - the copy to the XFB with a clear.
 tests/gxcopies/run.py replays it with copies made at once and made later
@@ -20,6 +21,7 @@ import sys
 
 MEM = 0x01800000
 TEX, COPY1, COPY2, COPY3, COPY4, COPY5, XFB = 0x100000, 0x200000, 0x210000, 0x220000, 0x230000, 0x240000, 0x400000
+COPY6, COPY7 = 0x250000, 0x260000
 
 
 class Stream:
@@ -122,6 +124,16 @@ def frame(s, n):
     for i, dst in enumerate((COPY2, COPY3, COPY4)):
         texture(s, dst, 16, 16)
         quad(s, 100 + 40 * i, 400, 132 + 40 * i, 432)
+    # one area copied twice in a row, nothing drawn in between (as the game does)
+    tev_colour(s)
+    quad(s, 40, 440, 56, 456, 0xFF20FFFF)
+    copy_tex(s, 40, 440, 16, 16, COPY6)
+    copy_tex(s, 40, 440, 16, 16, COPY7)
+    tev_textured(s)
+    texture(s, COPY7, 16, 16)
+    quad(s, 240, 440, 272, 472)
+    texture(s, COPY6, 16, 16)
+    quad(s, 280, 440, 312, 472)
     copy_tex(s, 600, 20, 16, 16, COPY5)
     s.bp((0x49 << 24) | 0)
     s.bp((0x4A << 24) | 639 | (479 << 10))

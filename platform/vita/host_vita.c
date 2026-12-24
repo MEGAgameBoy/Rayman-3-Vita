@@ -295,12 +295,36 @@ host_thread *host_thread_create(void (*fn)(void *), void *arg, uint32_t stack_si
     return t;
 }
 
+/* The Vita's fourth core (core 3) is the system's: an application's threads may
+ * not run there unless a kernel plugin opens it (CapUnlocker or
+ * CoreUnlocker80000H, both by GrapheneCt). Checked once by making a thread
+ * there. R3V_CORE3=0 leaves it alone. */
+#define CPU_MASK_CORE3 0x00080000
+static int core3_probe_entry(SceSize n, void *a) { (void)n; (void)a; return sceKernelExitDeleteThread(0); }
+int host_core3_open(void) {
+    static int open = -1;
+    if (open >= 0) return open;
+    const char *e = getenv("R3V_CORE3");
+    if (e && atoi(e) == 0) { host_log("fourth core: not used (R3V_CORE3=0)"); return open = 0; }
+    SceUID id = sceKernelCreateThread("r3v_core3", core3_probe_entry, 0x10000100, 0x1000, 0, CPU_MASK_CORE3, NULL);
+    if (id >= 0) {
+        sceKernelStartThread(id, 0, NULL);
+        open = 1;
+        host_log("fourth core: open, a vertex worker goes there");
+    } else {
+        open = 0;
+        host_log("fourth core: closed to applications (%08x); the CapUnlocker or CoreUnlocker80000H plugin opens it", (unsigned)id);
+    }
+    return open;
+}
+
 static host_thread *helper_create(void (*fn)(void *), void *arg, uint32_t stack_size, int core, int prio) {
     host_thread *t = calloc(1, sizeof *t);
     t->fn = fn; t->arg = arg;
-    if (core < 0 || core > 2) core = 1;
+    if (core == 3 && !host_core3_open()) core = 2;
+    if (core < 0 || core > 3) core = 1;
     t->id = sceKernelCreateThread("r3v_helper", thread_entry, prio, stack_size < 0x80000 ? 0x80000 : stack_size, 0,
-                                  SCE_KERNEL_CPU_MASK_USER_0 << core, NULL);
+                                  core == 3 ? CPU_MASK_CORE3 : SCE_KERNEL_CPU_MASK_USER_0 << core, NULL);
     if (t->id < 0) host_fatal("sceKernelCreateThread failed: %08x", t->id);
     {   char nm[20]; snprintf(nm, sizeof nm, "core%d helper", core); reg_thread(t->id, nm); }
     sceKernelStartThread(t->id, sizeof t, &t);
@@ -648,6 +672,16 @@ static const char k_config_template[] =
     "# together instead of one by one, each of which stalled the graphics.\n"
     "# 0 = one by one, as before (if an effect looks wrong with this)\n"
     "#R3V_DEFER_COPIES=0\n"
+    "\n"
+    "# Small copies repeated from the frame before (the swamp makes 60 a frame)\n"
+    "# made only every n-th frame (2 to 8); in between their textures keep the\n"
+    "# last copy. Faster there; an effect then updates less often. 1 = every frame\n"
+    "#R3V_COPY_EVERY=2\n"
+    "\n"
+    "# The fourth CPU core belongs to the system unless a plugin opens it\n"
+    "# (CapUnlocker or CoreUnlocker80000H under *KERNEL in ur0:tai/config.txt);\n"
+    "# when open, a second vertex worker runs there. 0 = don't use it\n"
+    "#R3V_CORE3=0\n"
     "\n"
     "# Scenes per frame the GPU may queue for each picture buffer (1 to 8): more\n"
     "# lets the graphics thread go on while the GPU finishes copies of the picture\n"

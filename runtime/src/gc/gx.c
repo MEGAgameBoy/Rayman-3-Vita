@@ -62,6 +62,7 @@ static int gl_xf_active(void);
 static int gl_xf_checking(void);
 static void gl_xf_write(void);
 static int s_pcopy_n;                       /* copies to texture still to be made (gx_gl.inc) */
+static uint32_t s_draw_seq;
 static void gl_copies_before_draw(void);
 #else
 #define s_gl 0
@@ -1003,7 +1004,7 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
     if (s_null_gx || s_fskip_on) { gx_vertices += (uint32_t)count; return; }
     if (s_cap_state) gx_capture(prim, vat, data, count);
 #ifdef R3V_HAVE_GL
-    if (s_gl && s_pcopy_n) gl_copies_before_draw();
+    if (s_gl) { s_draw_seq++; if (s_pcopy_n) gl_copies_before_draw(); }
 #endif
 #ifndef __vita__
     {   /* R3V_DRAW_LOG=frame:file (analysis): every draw of that frame, one line each */
@@ -1344,13 +1345,16 @@ void gx_perf_report(void) {
     pr_lastn = gx_prims; bw_last = gx_bp_writes; bs_last = gx_bp_same; vw_last = gx_vwork_us; pj_last = gx_par_jobs; ec_last = gx_efb_copies;
 #ifdef R3V_HAVE_GL
     {   extern uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;
-        static uint32_t cd_last, cr_last, cu_last, co_last, cw_last;
-        if (frames > 0 && gx_copies_deferred != cd_last)
-            host_log("perf:   small copies made later: %.1f per frame, in %.1f groups (%.1f for a draw over their area, %.1f for a draw that used one, %.1f for a copy from the same area)",
+        extern uint32_t gx_copies_skipped, gx_copy_us;
+        static uint32_t cd_last, cr_last, cu_last, co_last, cw_last, cs_last, ct_last;
+        if (frames > 0 && (gx_copies_deferred != cd_last || gx_copies_skipped != cs_last))
+            host_log("perf:   small copies made later: %.1f per frame, in %.1f groups (%.1f for a draw over their area, %.1f for a draw that used one, %.1f for a copy from the same area); %.1f left out; copies took %.1f ms per frame",
                      (double)(gx_copies_deferred - cd_last) / frames, (double)(gx_copy_runs - cr_last) / frames,
                      (double)(gx_copy_runs_draw - cw_last) / frames, (double)(gx_copy_runs_use - cu_last) / frames,
-                     (double)(gx_copy_runs_overlap - co_last) / frames);
-        cd_last = gx_copies_deferred; cr_last = gx_copy_runs; cu_last = gx_copy_runs_use; co_last = gx_copy_runs_overlap; cw_last = gx_copy_runs_draw; }
+                     (double)(gx_copy_runs_overlap - co_last) / frames, (double)(gx_copies_skipped - cs_last) / frames,
+                     (double)(gx_copy_us - ct_last) / 1000.0 / frames);
+        cd_last = gx_copies_deferred; cr_last = gx_copy_runs; cu_last = gx_copy_runs_use; co_last = gx_copy_runs_overlap; cw_last = gx_copy_runs_draw;
+        cs_last = gx_copies_skipped; ct_last = gx_copy_us; }
 #endif
     extern uint32_t gk_lc_access, gk_lc_dma_bytes;
     static uint32_t lc_last, lcd_last;
@@ -1770,11 +1774,11 @@ void gx_replay(const char *path) {
     host_log("replayed %d chunks, %llu bytes, %u vertices, %u EFB copies", chunks, (unsigned long long)bytes,
              (unsigned)gx_vertices, (unsigned)gx_efb_copies);
 #ifdef R3V_HAVE_GL
-    {   extern uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;
-        if (gx_copies_deferred)
-            host_log("copies made later: %u, in %u groups (%u for a draw over their area, %u for a draw that used one, %u for a copy from the same area)",
+    {   extern uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw, gx_copies_skipped;
+        if (gx_copies_deferred || gx_copies_skipped)
+            host_log("copies made later: %u, in %u groups (%u for a draw over their area, %u for a draw that used one, %u for a copy from the same area); %u left out",
                      (unsigned)gx_copies_deferred, (unsigned)gx_copy_runs, (unsigned)gx_copy_runs_draw, (unsigned)gx_copy_runs_use,
-                     (unsigned)gx_copy_runs_overlap); }
+                     (unsigned)gx_copy_runs_overlap, (unsigned)gx_copies_skipped); }
 #endif
 }
 

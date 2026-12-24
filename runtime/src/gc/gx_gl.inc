@@ -650,12 +650,14 @@ static tev_prog *tev_program(void) {
 /* ------------------------------------------------------------ textures */
 
 /* EFB copies to texture live only on the GPU: looked up by address first. */
-typedef struct { uint32_t addr, w, h, fmt; GLuint tex; uint32_t gen; uint16_t wrap; uint8_t pending, sized; } efb_tex;
+typedef struct { uint32_t addr, w, h, fmt; GLuint tex; uint32_t gen; uint16_t wrap; uint8_t pending, sized;
+                 int16_t sx, sy, sw, sh; uint32_t frame; } efb_tex;     /* (source and frame of the last copy) */
 #define EFB_TEXS 96
 static efb_tex s_efbtex[EFB_TEXS];
 static int s_efbtex_next;
 /* copies to texture made later (see gl_run_copies) */
-typedef struct { int e; int x0, y0, w, h; float u0, v0, u1, v1; int mode, alloc; } pend_copy;
+typedef struct { int e; int x0, y0, w, h; float u0, v0, u1, v1; int mode, alloc; uint32_t seq; } pend_copy;
+static uint32_t s_draw_seq;             /* draws so far (a waiting copy notes it: were there draws since?) */
 static pend_copy s_pcopy[EFB_TEXS];
 static int s_pcopy_n;
 static void gl_run_copies(int why);
@@ -1071,6 +1073,14 @@ static uint8_t *s_glv;                  /* packed vertices, GLV_STRIDE(s_batch_n
 static int s_glv_n;                     /* count in vertices */
 static int s_batch_ntex = -1;
 static int s_copies_since_swap, s_draws_since_swap, s_force_frame;
+static int s_rt_new_since_swap;         /* copy framebuffers made (each a vitaGL render target) */
+/* Copies without a presented frame before the last frame is shown again: vitaGL
+ * frees memory only when a frame is presented, and keeps at most 128 render
+ * targets to free per frame. Copies reuse a framebuffer per size, so only new
+ * sizes make render targets; before, every 48 copies counted, and the area with
+ * 60 small copies a frame showed a frame again in each of its frames. */
+#define COPIES_BEFORE_FRAME_END 1024
+#define RT_BEFORE_FRAME_END 48
 static void gl_force_frame_end(void);
 static uint8_t *s_hv; static size_t s_hv_cap;    /* heap storage for a batch (s_glv, s_gli point here or in the rings) */
 static uint16_t *s_hi; static size_t s_hi_cap;
@@ -1158,7 +1168,7 @@ static int gl_ring_reserve(int count, int ntri) {
 
 /* a frame was presented */
 static void gl_frame_ended(void) {
-    s_copies_since_swap = s_draws_since_swap = 0;
+    s_copies_since_swap = s_draws_since_swap = s_rt_new_since_swap = 0;
 #ifdef __vita__
     if (s_ring_on > 0) { gr_frame(&s_vr); gr_frame(&s_ir); }
 #endif
@@ -1940,6 +1950,7 @@ static void gl_bind_copy_target(GLuint tex, int w, int h) {
         if (s_cfbo[pick].fbo) glDeleteFramebuffers(1, &s_cfbo[pick].fbo);
         glGenFramebuffers(1, &s_cfbo[pick].fbo);
         s_cfbo[pick].w = w; s_cfbo[pick].h = h;
+        s_rt_new_since_swap++;
     }
     s_cfbo[pick].used = ++s_cfbo_clock;
     glBindFramebuffer(GL_FRAMEBUFFER, s_cfbo[pick].fbo);
@@ -1959,11 +1970,13 @@ static void gl_bind_copy_target(GLuint tex, int w, int h) {
  * copy to the XFB ends the EFB's scene anyway). Copies that clear the EFB are
  * made at once, as before. */
 #define DEFER_MAX_PIXELS (128 * 128)
-static int s_defer_on = -1, s_defer_any;
+static int s_defer_on = -1, s_defer_any, s_copy_every = 1;
+uint32_t gx_copies_skipped, gx_copy_us;     /* stats: copies left out (R3V_COPY_EVERY); time making copies */
 uint32_t gx_copies_deferred, gx_copy_runs, gx_copy_runs_use, gx_copy_runs_overlap, gx_copy_runs_draw;     /* stats */
 
 static void gl_run_copies(int why) {
     if (!s_pcopy_n) return;
+    uint64_t t0 = host_time_us();
     gls_reset();
     gl_flush();
     s_gl_dirty = 1;
@@ -1990,7 +2003,8 @@ static void gl_run_copies(int why) {
     gls_reset();
     gl_bind_efb();
     gl_check("copies made later");
-    if (++s_copies_since_swap > 48) gl_force_frame_end();
+    gx_copy_us += (uint32_t)(host_time_us() - t0);
+    if (++s_copies_since_swap > COPIES_BEFORE_FRAME_END || s_rt_new_since_swap > RT_BEFORE_FRAME_END) gl_force_frame_end();
 }
 
 /* A draw is coming: waiting copies whose source it may draw over are made
@@ -2045,19 +2059,39 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
     if (s_defer_on < 0) {
         const char *d = getenv("R3V_DEFER_COPIES");
         s_defer_on = d ? atoi(d) : 1;
+        const char *ce = getenv("R3V_COPY_EVERY");
+        s_copy_every = ce ? atoi(ce) : 1;
+        if (s_copy_every < 1) s_copy_every = 1;
+        if (s_copy_every > 8) s_copy_every = 8;
+        if (s_copy_every > 1) host_log("small copies: each repeated one made every %d frames (R3V_COPY_EVERY)", s_copy_every);
 #ifndef __vita__
         s_defer_any = getenv("R3V_DEFER_ANY") && atoi(getenv("R3V_DEFER_ANY"));   /* tests: copies of any size wait */
         if (getenv("R3V_DUMP_COPIES") && atoi(getenv("R3V_DUMP_COPIES"))) s_defer_on = 0;
 #endif
     }
     if (s_defer_on && !clear && (tw * th <= DEFER_MAX_PIXELS || s_defer_any)) {
-        /* the same EFB area as a waiting copy: what is there now was drawn for this one */
-        for (int i = 0; i < s_pcopy_n; i++) {
-            pend_copy *p = &s_pcopy[i];
-            if (x0 < p->x0 + p->w && p->x0 < x0 + w && y0 < p->y0 + p->h && p->y0 < y0 + h) { gl_run_copies(2); break; }
-        }
         efb_tex *e = NULL;
         for (int i = 0; i < EFB_TEXS; i++) if (s_efbtex[i].tex && s_efbtex[i].addr == dst) e = &s_efbtex[i];
+        /* R3V_COPY_EVERY=n: the same copy as last frame (same place, size and source
+         * area) is made only every n-th frame; in between, the texture keeps the
+         * last one. Spread over the frames by address, so each frame makes about
+         * 1/n of them. */
+        if (s_copy_every > 1 && e && e->sized && !e->pending && e->w == (uint32_t)tw && e->h == (uint32_t)th &&
+            e->fmt == (uint32_t)fmt && e->sx == x0 && e->sy == y0 && e->sw == w && e->sh == h &&
+            gx_frame_count - e->frame <= (uint32_t)s_copy_every &&
+            (gx_frame_count + (dst >> 5) * 2654435761u % 64u) % (uint32_t)s_copy_every != 0) {
+            gx_copies_skipped++;
+            return;
+        }
+        /* The same EFB area as a waiting copy. With R3V_DEFER_COPIES=1 a draw that
+         * could have changed it made the waiting copy already, so both see the same
+         * picture and can wait together (the game copies each area twice in a row:
+         * round 24's log). With 2, a draw since then may have changed it. */
+        if (s_defer_on == 2)
+            for (int i = 0; i < s_pcopy_n; i++) {
+                pend_copy *p = &s_pcopy[i];
+                if (p->seq != s_draw_seq && x0 < p->x0 + p->w && p->x0 < x0 + w && y0 < p->y0 + p->h && p->y0 < y0 + h) { gl_run_copies(2); break; }
+            }
         if (e && e->pending) gl_run_copies(0);           /* (a second copy to the same place before the first was used) */
         if (!e) {
             e = &s_efbtex[s_efbtex_next];
@@ -2068,14 +2102,16 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
         pend_copy *p = &s_pcopy[s_pcopy_n++];
         p->e = (int)(e - s_efbtex);
         p->x0 = x0; p->y0 = y0; p->w = w; p->h = h;
-        p->u0 = u0; p->v0 = v0; p->u1 = u1; p->v1 = v1; p->mode = mode;
+        p->u0 = u0; p->v0 = v0; p->u1 = u1; p->v1 = v1; p->mode = mode; p->seq = s_draw_seq;
         p->alloc = e->w != (uint32_t)tw || e->h != (uint32_t)th || e->addr != dst || !e->sized;
         e->addr = dst; e->w = (uint32_t)tw; e->h = (uint32_t)th; e->fmt = (uint32_t)fmt;
         e->pending = 1; e->sized = 1;
+        e->sx = (int16_t)x0; e->sy = (int16_t)y0; e->sw = (int16_t)w; e->sh = (int16_t)h; e->frame = gx_frame_count;
         gx_copies_deferred++;
         goto log_kind;
     }
     gl_run_copies(0);
+    uint64_t tc0 = host_time_us();
     gls_reset();
     gl_flush();
     s_gl_dirty = 1;
@@ -2088,6 +2124,7 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw * s_gl_scale, th * s_gl_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     }
     e->addr = dst; e->w = (uint32_t)tw; e->h = (uint32_t)th; e->fmt = (uint32_t)fmt; e->sized = 1;
+    e->sx = (int16_t)x0; e->sy = (int16_t)y0; e->sw = (int16_t)w; e->sh = (int16_t)h; e->frame = gx_frame_count;
     gl_bind_copy_target(e->tex, tw * s_gl_scale, th * s_gl_scale);
     glViewport(0, 0, tw * s_gl_scale, th * s_gl_scale);
     gl_quad(s_efb_tex, u0, v0, u1, v1, mode);
@@ -2120,7 +2157,8 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
 #endif
     gl_bind_efb();
     gl_check("copy to texture");
-    if (++s_copies_since_swap > 48) gl_force_frame_end();
+    gx_copy_us += (uint32_t)(host_time_us() - tc0);
+    if (++s_copies_since_swap > COPIES_BEFORE_FRAME_END || s_rt_new_since_swap > RT_BEFORE_FRAME_END) gl_force_frame_end();
 log_kind:
     {   /* each kind of copy once in the log (diagnostics from device logs) */
         static uint32_t seen[32]; static int nseen;
@@ -2208,7 +2246,7 @@ static void gl_present_texture(GLuint tex, int w, int h) {
  * copying without presenting (loading), this keeps that bounded. */
 static void gl_force_frame_end(void) {
     static int busy;
-    if (busy || !s_last_tex) { s_copies_since_swap = s_draws_since_swap = 0; return; }
+    if (busy || !s_last_tex) { s_copies_since_swap = s_draws_since_swap = s_rt_new_since_swap = 0; return; }
     busy = 1;
     s_force_frame = 0;
     gl_present_texture(s_last_tex, s_last_w, s_last_h);

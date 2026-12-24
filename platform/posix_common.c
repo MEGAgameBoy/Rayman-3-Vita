@@ -116,6 +116,7 @@ host_thread *host_helper_create(void (*fn)(void *), void *arg, uint32_t stack_si
     return host_thread_create(fn, arg, stack_size);
 }
 
+int host_core3_open(void) { return 0; }
 host_thread *host_helper_create_hi(void (*fn)(void *), void *arg, uint32_t stack_size, int core) {
     return host_helper_create(fn, arg, stack_size, core);
 }

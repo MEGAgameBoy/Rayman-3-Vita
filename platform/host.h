@@ -91,6 +91,9 @@ host_thread *host_thread_create(void (*fn)(void *), void *arg, uint32_t stack_si
 host_thread *host_helper_create(void (*fn)(void *), void *arg, uint32_t stack_size, int core);
 /* the same at a higher priority than the guest and the other helpers (DSP thread) */
 host_thread *host_helper_create_hi(void (*fn)(void *), void *arg, uint32_t stack_size, int core);
+/* Vita: 1 when the fourth core (core 3) can run the application's threads
+ * (a kernel plugin opened it); host_helper_create(..., 3) falls back to core 2 */
+int host_core3_open(void);
 host_sema   *host_sema_create(int initial);
 /* Keeps the calling thread on CPU core n (Vita: user cores 0-2; elsewhere a
  * no-op). Guest threads run on core 0, helper threads on the others. */

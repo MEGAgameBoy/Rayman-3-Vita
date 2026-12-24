@@ -1491,3 +1491,50 @@ copies group will show in the next log.
   Two arrays in the level's static data give about 7K; the rest come from arrays in
   the heap (characters and objects, several drawn in 6 or 30 parts), the largest two
   draws being 7409 and 5514 vertices.
+
+## Round twenty-four: the swamp (device logs 75d8dc50 and 7f11ee62)
+
+Both settings in the swamp level (`R3V_DEFER_COPIES=1` and `=2`): 10.1-11.0 fps, the
+GX thread 95% busy, 60 small copies a frame. Against round 23's 7.4-8.7 fps in the
+same place, the render targets' 8 scenes per frame helped by about a third, but the
+copies were still made one group at a time: 57 groups for 60 copies. The reasons the
+log gave per frame:
+
+| setting | for a draw over their area | for a draw that used one | for a copy from the same area |
+|---|---|---|---|
+| 1 | 23-28 | 0-4 | 30 |
+| 2 | 0 | 27 | 30 |
+
+So the game copies each area twice in a row (30 pairs a frame), with nothing drawn in
+between, and draws with the copy right after. The second copy of a pair made the first
+one at once (the rule for a corner of the EFB used over and over). With setting 1 that
+rule is not needed: any draw that could have changed the area has already made the
+waiting copies, so both copies of a pair see the same picture and now wait together.
+With setting 2 the rule applies only when there were draws since the waiting copy.
+That should halve the groups in the swamp.
+
+Also:
+- **The last frame was shown again in every swamp frame** (`56 frames shown again` per
+  5 s): the safety limit of 48 copies without a presented frame. It exists because
+  vitaGL frees memory only when a frame is presented and keeps at most 128 render
+  targets to free per frame; but copies reuse a framebuffer per size, so only new
+  sizes make render targets. The limit now counts those (48), plus 1024 copies of any
+  kind for loading screens that copy without presenting.
+- **`R3V_COPY_EVERY=n`** (default 1): a small copy that repeats the one before to the
+  same place (same size, format and source area, within the last n frames) is made only
+  every n-th frame, spread over the frames by address; in between, its texture keeps
+  the last copy. A trade of the effect's update rate for speed.
+- The log line now says how many copies were left out and how long copies took on the
+  GX thread (`copies took X ms per frame`).
+- **The fourth core.** It belongs to the system: an application's threads can't run
+  there, so PSVshell shows it at the system's 10-15%. The CapUnlocker and
+  CoreUnlocker80000H kernel plugins (GrapheneCt) open it to applications. The runtime
+  now tries to make a thread on it (`CPU_MASK_CORE3`, 0x80000) and logs `fourth core:
+  open` or `closed`; when open, a second vertex worker runs there. `R3V_CORE3=0`
+  leaves it alone.
+
+`tests/gxcopies` gained the game's pattern (one area copied twice in a row, both drawn
+with) and a run with `R3V_COPY_EVERY=2`: with setting 1 the 14 copies of the two
+frames are made in 12 groups and the frames are the same as with copies made at once;
+with every 2, 7 of them are left out on the second frame and its picture is the same
+(the copied areas don't change in that stream).
