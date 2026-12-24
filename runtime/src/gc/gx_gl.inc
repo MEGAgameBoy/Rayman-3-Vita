@@ -2060,7 +2060,7 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
         const char *d = getenv("R3V_DEFER_COPIES");
         s_defer_on = d ? atoi(d) : 1;
         const char *ce = getenv("R3V_COPY_EVERY");
-        s_copy_every = ce ? atoi(ce) : 1;
+        s_copy_every = ce ? atoi(ce) : 2;      /* 2 by default since round 25 (the swamp: 11 -> 15 fps) */
         if (s_copy_every < 1) s_copy_every = 1;
         if (s_copy_every > 8) s_copy_every = 8;
         if (s_copy_every > 1) host_log("small copies: each repeated one made every %d frames (R3V_COPY_EVERY)", s_copy_every);
@@ -2072,7 +2072,7 @@ static void gl_copy_to_texture(uint32_t dst, int x0, int y0, int w, int h, int f
     if (s_defer_on && !clear && (tw * th <= DEFER_MAX_PIXELS || s_defer_any)) {
         efb_tex *e = NULL;
         for (int i = 0; i < EFB_TEXS; i++) if (s_efbtex[i].tex && s_efbtex[i].addr == dst) e = &s_efbtex[i];
-        /* R3V_COPY_EVERY=n: the same copy as last frame (same place, size and source
+        /* R3V_COPY_EVERY=n (default 2): the same copy as last frame (same place, size and source
          * area) is made only every n-th frame; in between, the texture keeps the
          * last one. Spread over the frames by address, so each frame makes about
          * 1/n of them. */

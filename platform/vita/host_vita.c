@@ -299,22 +299,36 @@ host_thread *host_thread_create(void (*fn)(void *), void *arg, uint32_t stack_si
  * not run there unless a kernel plugin opens it (CapUnlocker or
  * CoreUnlocker80000H, both by GrapheneCt). Checked once by making a thread
  * there. R3V_CORE3=0 leaves it alone. */
-#define CPU_MASK_CORE3 0x00080000
-static int core3_probe_entry(SceSize n, void *a) { (void)n; (void)a; return sceKernelExitDeleteThread(0); }
+#define CPU_MASK_CORE3 SCE_KERNEL_CPU_MASK_SYSTEM      /* 0x80000 */
+/* the test thread: pins itself there (as the workers do) and says where it ran */
+static volatile int s_core3_ran = -2;
+static int core3_probe_entry(SceSize n, void *a) {
+    (void)n; (void)a;
+    SceUID me = sceKernelGetThreadId();
+    sceKernelChangeThreadCpuAffinityMask(me, CPU_MASK_CORE3);
+    sceKernelDelayThread(1000);
+    SceKernelThreadInfo info; memset(&info, 0, sizeof info); info.size = sizeof info;
+    int cpu = sceKernelGetThreadInfo(me, &info) >= 0 ? (int)info.currentCpuId : -1;
+    __atomic_store_n(&s_core3_ran, cpu, __ATOMIC_RELEASE);
+    return sceKernelExitDeleteThread(0);
+}
 int host_core3_open(void) {
     static int open = -1;
     if (open >= 0) return open;
     const char *e = getenv("R3V_CORE3");
     if (e && atoi(e) == 0) { host_log("fourth core: not used (R3V_CORE3=0)"); return open = 0; }
     SceUID id = sceKernelCreateThread("r3v_core3", core3_probe_entry, 0x10000100, 0x1000, 0, CPU_MASK_CORE3, NULL);
-    if (id >= 0) {
-        sceKernelStartThread(id, 0, NULL);
-        open = 1;
-        host_log("fourth core: open, a vertex worker goes there");
-    } else {
+    if (id < 0) {
         open = 0;
         host_log("fourth core: closed to applications (%08x); the CapUnlocker or CoreUnlocker80000H plugin opens it", (unsigned)id);
+        return open;
     }
+    sceKernelStartThread(id, 0, NULL);
+    for (int i = 0; i < 200 && __atomic_load_n(&s_core3_ran, __ATOMIC_ACQUIRE) == -2; i++) sceKernelDelayThread(1000);
+    int ran = __atomic_load_n(&s_core3_ran, __ATOMIC_ACQUIRE);
+    open = ran == 3;
+    if (open) host_log("fourth core: open (a test thread ran there); a vertex worker goes there");
+    else host_log("fourth core: a thread for it was accepted but ran on core %d; not used", ran);
     return open;
 }
 
@@ -354,6 +368,10 @@ void *host_alloc_guest_ram(uint32_t size) {
 }
 
 void host_thread_pin(int core) {
+    if (core == 3) {        /* the fourth core, when a plugin opened it; else core 2 */
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), host_core3_open() ? CPU_MASK_CORE3 : SCE_KERNEL_CPU_MASK_USER_2);
+        return;
+    }
     if (core < 0 || core > 2) return;
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0 << core);
 }
@@ -674,9 +692,10 @@ static const char k_config_template[] =
     "#R3V_DEFER_COPIES=0\n"
     "\n"
     "# Small copies repeated from the frame before (the swamp makes 60 a frame)\n"
-    "# made only every n-th frame (2 to 8); in between their textures keep the\n"
-    "# last copy. Faster there; an effect then updates less often. 1 = every frame\n"
-    "#R3V_COPY_EVERY=2\n"
+    "# made only every n-th frame (default 2; up to 8); in between their textures\n"
+    "# keep the last copy. Faster there; an effect then updates less often.\n"
+    "# 1 = every frame, as before\n"
+    "#R3V_COPY_EVERY=1\n"
     "\n"
     "# The fourth CPU core belongs to the system unless a plugin opens it\n"
     "# (CapUnlocker or CoreUnlocker80000H under *KERNEL in ur0:tai/config.txt);\n"

@@ -1538,3 +1538,32 @@ with) and a run with `R3V_COPY_EVERY=2`: with setting 1 the 14 copies of the two
 frames are made in 12 groups and the frames are the same as with copies made at once;
 with every 2, 7 of them are left out on the second frame and its picture is the same
 (the copied areas don't change in that stream).
+
+## Round twenty-five: the swamp at 15 fps, and the fourth core (logs 3c2bd235, be3cbfc9)
+
+In the swamp, with round 24's build:
+
+| setting | groups per frame | copies took | fps |
+|---|---|---|---|
+| default (every copy made) | 27 (was 57) | 33-38 ms per frame | 10.5-12.1 |
+| `R3V_COPY_EVERY=2` | 17, 27 copies left out | 5-6.5 ms per frame | 13.9-15.6 |
+
+With every other repeated copy left out, the GX thread's GL calls went from 15% to
+33-41%: part of the wait moved from the copies into the draws, which is what a GPU
+that is behind looks like (the GX thread's real run time is 65-71% of the time while
+it counts as 93% busy). The player found `R3V_COPY_EVERY=2` better overall, so it is
+the default now (`R3V_COPY_EVERY=1` makes every copy).
+
+**The fourth core.** With CapUnlocker installed the runtime said `fourth core: open`
+and made the second vertex worker with core 3's mask, but the thread report showed it
+running on core 2 (`core3 helper ran 3-12% (core 2)`), and PSVshell kept core 4 at the
+system's 14-17%. The cause was in the worker itself: on start, every worker pinned
+itself to core 2 whenever the GX thread was on, which undid the mask it was made with.
+Each worker now pins itself to the core it was made for (`host_thread_pin(3)` uses the
+system core's mask, `SCE_KERNEL_CPU_MASK_SYSTEM`). CapUnlocker only makes the
+kernel accept that mask (it patches the thread manager's "illegal affinity" check), so
+the test at start now has its thread pin itself there and report the core it runs on;
+the core is used only if that is 3.
+
+The user's own save with every level open is kept outside the repository, for
+reproducing the swamp on the desktop later.

@@ -777,9 +777,12 @@ static void vw_piece(int k) {
 }
 
 static void vw_main(void *arg) {
-    int w = (int)(intptr_t)arg;
+    int w = (int)(intptr_t)arg & 0xFF;
     uint32_t seen = 0;
-    host_thread_pin(s_gxt_on ? 2 : 1 + w % 2);  /* the guest runs on core 0, the GX thread on 1 */
+    /* the core it was made for: the guest runs on core 0, the GX thread on 1.
+     * (This pinned every worker to core 2 with the GX thread on, so round 24's
+     * worker for the fourth core ran on core 2.) */
+    host_thread_pin((int)(intptr_t)arg >> 8);
     for (;;) {
         int spins = 0;
         while (__atomic_load_n(&s_vw_gen, __ATOMIC_ACQUIRE) == seen) {
@@ -820,7 +823,8 @@ static void vw_init(void) {
     if (s_vw_n > VW_MAX) s_vw_n = VW_MAX;
     for (int w = 0; w < s_vw_n; w++) {
         s_vw_wake[w] = host_sema_create(0);
-        host_helper_create(vw_main, (void *)(intptr_t)w, 64 * 1024, s_gxt_on ? (c3 && w % 2 ? 3 : 2) : 1 + w % 2);
+        int core = s_gxt_on ? (c3 && w % 2 ? 3 : 2) : 1 + w % 2;
+        host_helper_create(vw_main, (void *)(intptr_t)(w | core << 8), 64 * 1024, core);
     }
     if (!s_vw_n) { host_log("vertex workers: 0"); return; }
     /* empty pieces that only the workers take: checks the hand-off and times it,
