@@ -190,6 +190,9 @@ if(VITA)
   # veneers; they must not hold absolute addresses, which have no relocation and break
   # as soon as the module is loaded elsewhere (VitaSDK's ld does this by default).
   target_link_options(r3vita PRIVATE -Wl,--pic-veneer -Wl,--no-merge-exidx-entries)
+  # room after the code for the module data vita-elf-create adds there: without it the
+  # build fails whenever the code happens to end just before the data segment
+  target_link_options(r3vita PRIVATE -Wl,--defsym=__sce_headroom=0x10000)
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_custom_command(TARGET r3vita POST_BUILD
