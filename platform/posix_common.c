@@ -117,6 +117,8 @@ host_thread *host_helper_create(void (*fn)(void *), void *arg, uint32_t stack_si
 }
 
 int host_core3_open(void) { return 0; }
+int host_log_on(void) { return 1; }
+void host_warning_screen(const char *const *lines) { for (int i = 0; lines[i]; i++) if (*lines[i]) host_log("%s", lines[i]); }
 host_thread *host_helper_create_hi(void (*fn)(void *), void *arg, uint32_t stack_size, int core) {
     return host_helper_create(fn, arg, stack_size, core);
 }

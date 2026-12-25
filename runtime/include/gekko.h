@@ -460,6 +460,26 @@ void gk_call(CPU* restrict c, uint32_t addr);     /* indirect call */
 void gk_jump(CPU* restrict c, uint32_t addr);     /* untracked direct transfer */
 gk_func gk_lookup(uint32_t addr);
 
+/* In the generated code each indirect call site keeps the last target it
+ * called and the compiled function for it: most sites (C++ virtual calls,
+ * callbacks) always call the same function, so the call is one compare instead
+ * of the lookup. Only one guest thread runs at a time, so the pair cannot be
+ * torn. Key 1 never matches (targets are word aligned). */
+typedef struct { uint32_t k0, k1; gk_func f0, f1; } gk_call_site;
+void gk_call_miss(CPU* restrict c, uint32_t addr, gk_call_site *s);
+#if defined(GK_GEN) && !defined(GK_NO_CALL_CACHE)
+#ifdef GK_CALL_CACHE_STATS
+extern uint32_t gk_icall_hits;
+#define GK_IC_HIT() (gk_icall_hits++)
+#else
+#define GK_IC_HIT() ((void)0)
+#endif
+#define gk_call(c_, a_) do { static gk_call_site gk_ics_ = { 1, 1, 0, 0 }; uint32_t gk_ica_ = (a_); \
+    if (GK_LIKELY(gk_ica_ == gk_ics_.k0)) { GK_IC_HIT(); gk_ics_.f0(c_); } \
+    else if (gk_ica_ == gk_ics_.k1) { GK_IC_HIT(); gk_ics_.f1(c_); } \
+    else gk_call_miss((c_), gk_ica_, &gk_ics_); } while (0)
+#endif
+
 void gk_sc(CPU* restrict c);
 void gk_rfi(CPU* restrict c);
 void gk_trap(CPU* restrict c, uint32_t addr);

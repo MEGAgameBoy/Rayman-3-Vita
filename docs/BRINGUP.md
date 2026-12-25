@@ -1567,3 +1567,71 @@ the core is used only if that is 3.
 
 The user's own save with every level open is kept outside the repository, for
 reproducing the swamp on the desktop later.
+
+## Round twenty-six: freezes, saves, and getting ready for a release (log e779a549)
+
+With round 25's build the fourth core worked (both vertex workers 40-76% busy) and the
+game thread was the bottleneck in levels (94-98% busy, 15-29 fps). The log showed where
+the short freezes came from: rows with `game thread blocked reading 8.4%` (nine disc
+reads, about 420 ms in all) and sound skips at the same time, and at start-up `memory
+card A: a directory or allocation table copy was half written ... restored`, a save cut
+short.
+
+**Disc reads off the game thread.** A DI read command used to read the file on the game
+thread and raise the interrupt at once. Now it goes to an I/O thread (core 3 when open,
+else core 2): the drive stays busy, the game goes on (it polls the DI registers or
+waits for the interrupt, as on the GameCube), and the game thread finishes the command
+and raises the interrupt when the read is done. A command that comes while a read is
+running waits for it. `R3V_DISC_ASYNC=0` brings the old way back. The log now says how
+long the game thread waited for the drive (`disc: ... game thread waited for the disc
+N%`) and the longest read.
+
+**Memory card writes off the game thread.** Card writes were flushed to
+`MemoryCardA.raw` on the game thread. Now the changed range is copied and written by
+the same I/O thread; a new flush waits for the one before. The PS button is blocked
+from the first change of a save until the card has been quiet for 2 seconds and
+everything is written, so a save can't be cut by the Vita's own menu or by closing the
+game from it. Reads and writes of a file that fail (the Vita going to sleep closes
+them) open the file again and try once more. The user's uploaded card checks out
+(header, both directory and allocation table copies, one save of 8 blocks): the
+message at start-up was the runtime repairing a copy from an earlier cut save, which
+is what it is for.
+
+**Hitch report.** Each perf block now has `hitches: longest frame X ms, N frames over 50
+ms, N over 100 ms; N shader programs made (X ms)` and the longest memory card write, so
+the next log says which of disc, card and shader compiles the remaining stutters are.
+
+**Widescreen follows the game.** `R3V_WIDESCREEN=game` (the default) follows the game's
+own 16:9 option (the flag at 0x805D873C): choosing 16:9 in the game's menu switches the
+port's picture and the widescreen scale fix together; 4:3 restores the game's scale
+factors. `1` and `0` still force it. A config.txt from before this version is
+rewritten (saved as `config_old.txt`), keeping every value but this one.
+
+**Release preparation.**
+- `config.txt` is a clean, versioned file (`# Rayman 3 Vita settings, version 2`) with
+  the player settings explained. A config without the version line is rewritten from
+  the template; values the player set are carried over, other active settings go
+  under `# Other settings`.
+- `R3V_LOG=0` by default: no `log.txt` unless asked for. The last 96 lines are kept in
+  memory, so turning it on or a fatal error still gets the start of the log.
+- The disc image is found by content: every `.iso`/`.gcm` in `ux0:data/r3vita/` is
+  checked for the game ID `GRHP41`. Other versions, NKit, compressed formats and short
+  files are listed with the reason.
+- Start-up screens: no disc image (an error), no `libshacccg.suprx` (an error that can
+  be skipped), no CapUnlocker (the same), no `r3v_code.bin` and a refused `r3v_code.bin`
+  (warnings; the game is then translated at start-up).
+- README: a step-by-step install guide.
+
+**Indirect calls.** Each indirect call site in the generated code now keeps its last
+two targets (`gk_call` in `gekko.h`), so a site that calls the same function again
+skips the lookup. In level 1 on the desktop about 27% of indirect calls are found there
+(1,500 of 5,500 a frame); the rest go through the lookup as before. This changes
+`gekko.h`, so code files from round 25 are refused (with the new warning): make
+`r3v_code.bin` again.
+
+`R3V_REG_STATS=1` adds the most used hardware registers to the perf report. In level 1
+on the desktop it is the DSP mailboxes (sound, about 60%), the interrupt cause and mask
+registers and the pad status registers, a few hundred accesses a frame, which their
+handlers serve without waiting. The 3% of game-thread time the Vita's profile puts in
+`[hardware registers]` is more than those handlers should cost, so the next device log
+with `R3V_REG_STATS=1` should show what it is.

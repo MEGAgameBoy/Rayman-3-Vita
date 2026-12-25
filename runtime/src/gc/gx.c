@@ -35,6 +35,21 @@ static uint16_t s_tlut[2][16][256];         /* decoded palette cache unused slot
 static uint32_t s_efb[EFB_W * EFB_H];
 static float    s_zb[EFB_W * EFB_H];
 uint32_t gx_frame_count;
+/* Hitches (stats): the longest time between two shown frames in each report,
+ * and how many took over 50 and 100 ms; and the shader programs made then
+ * (a new combination of the game's texture stages needs one). */
+uint32_t gx_prog_made; uint64_t gx_prog_us;
+static uint64_t s_gap_last, s_gap_max; static uint32_t s_gap_50, s_gap_100;
+static void gx_frame_gap(void) {
+    uint64_t now = host_time_us();
+    if (s_gap_last) {
+        uint64_t g = now - s_gap_last;
+        if (g > s_gap_max) s_gap_max = g;
+        if (g > 50000) s_gap_50++;
+        if (g > 100000) s_gap_100++;
+    }
+    s_gap_last = now;
+}
 uint32_t gx_frames_done;                /* copies to the XFB with something drawn (GX thread) */
 static int s_dump_state;                /* frame dump: 0 off, 1 waiting for a frame end, 2 recording, 3 recorded */
 static int s_dump_xfb;                  /* frame dump: a copy to the XFB was made */
@@ -1186,7 +1201,7 @@ static void present_slot(int slot) {
 
 static void present_slot_inner(int slot, const xfb_entry *e) {
 #ifdef R3V_HAVE_GL
-    if (s_gl) { gl_present_texture(s_xfb_gltex[slot], e->w, e->h); gx_frame_count++; return; }
+    if (s_gl) { gl_present_texture(s_xfb_gltex[slot], e->w, e->h); gx_frame_count++; gx_frame_gap(); return; }
 #endif
     host_present(e->px, e->w, e->h, e->w);
     gx_frame_count++;
@@ -1211,7 +1226,7 @@ static void present_yuyv(uint32_t xfb, int width, int height, uint32_t stride) {
         }
     }
 #ifdef R3V_HAVE_GL
-    if (s_gl) { host_gl_acquire(); gl_present_pixels(buf, width, height); gx_frame_count++; return; }
+    if (s_gl) { host_gl_acquire(); gl_present_pixels(buf, width, height); gx_frame_count++; gx_frame_gap(); return; }
 #endif
     host_present(buf, width, height, width);
     gx_frame_count++;
@@ -1220,6 +1235,7 @@ static void present_yuyv(uint32_t xfb, int width, int height, uint32_t stride) {
 /* every 5 s of real time: frames shown and where the time went */
 int gx_busy(void);
 void gx_perf_report(void) {
+    if (!host_log_on()) return;                 /* no log file (Vita: R3V_LOG=0) */
     extern uint64_t gk_idle_us;
     static uint64_t idle_last;
     static uint64_t t_last, gx_last, pr_last, gl_last;
@@ -1320,12 +1336,21 @@ void gx_perf_report(void) {
         for (int b = 0; b < 16; b++) if (gc_irq_by_cause[b] != bc_last[b]) { o += snprintf(l + o, sizeof l - (size_t)o, " %s %u", nm[b], (unsigned)((gc_irq_by_cause[b] - bc_last[b]) * 1e6 / dt)); bc_last[b] = gc_irq_by_cause[b]; }
         host_log("%s", l);
     }
-    {   extern uint64_t gc_disc_us, gc_disc_bytes; extern uint32_t gc_disc_reads; void gc_hot_report(void);
+    {   extern uint64_t gc_disc_us, gc_disc_bytes, gc_disc_wait_us, gc_disc_max_us, gc_card_write_max_us; extern uint32_t gc_disc_reads; void gc_hot_report(void);
+        static uint64_t dw_last;
         static uint64_t du_last, db_last; static uint32_t dr_last;
         if (gc_disc_reads != dr_last)
-            host_log("perf:   disc: %u reads, %.0f KB/s, game thread blocked reading %.1f%%", (unsigned)(gc_disc_reads - dr_last),
-                     (double)(gc_disc_bytes - db_last) / 1024.0 * 1e6 / dt, 100.0 * (double)(gc_disc_us - du_last) / dt);
-        du_last = gc_disc_us; db_last = gc_disc_bytes; dr_last = gc_disc_reads;
+            host_log("perf:   disc: %u reads, %.0f KB/s, longest %.0f ms; game thread waited for the disc %.1f%%", (unsigned)(gc_disc_reads - dr_last),
+                     (double)(gc_disc_bytes - db_last) / 1024.0 * 1e6 / dt, (double)gc_disc_max_us / 1000.0,
+                     100.0 * (double)(gc_disc_wait_us - dw_last) / dt);
+        if (gc_card_write_max_us) host_log("perf:   memory card: longest write to its file %.0f ms", (double)gc_card_write_max_us / 1000.0);
+        {   static uint32_t pm_last; static uint64_t pu_last;
+            host_log("perf:   hitches: longest frame %.0f ms, %u frames over 50 ms, %u over 100 ms; %u shader programs made (%.0f ms)",
+                     (double)s_gap_max / 1000.0, (unsigned)s_gap_50, (unsigned)s_gap_100, (unsigned)(gx_prog_made - pm_last),
+                     (double)(gx_prog_us - pu_last) / 1000.0);
+            s_gap_max = 0; s_gap_50 = s_gap_100 = 0; pm_last = gx_prog_made; pu_last = gx_prog_us; }
+        gc_disc_max_us = 0; gc_card_write_max_us = 0;
+        du_last = gc_disc_us; db_last = gc_disc_bytes; dr_last = gc_disc_reads; dw_last = gc_disc_wait_us;
         gc_hot_report();
         { void gc_prof_report(void); gc_prof_report(); }
         host_sched_report();
@@ -1367,12 +1392,13 @@ void gx_perf_report(void) {
                  (double)(gk_gp_writes - gp_last) / frames / 1024.0);
     lc_last = gk_lc_access; lcd_last = gk_lc_dma_bytes; cr_last = gk_cp_reads; pe_last = gk_pe_reads; id_last = gk_idle_calls; gp_last = gk_gp_writes;
     {
-        extern uint32_t gk_tb_reads, gk_irq_n, gk_icalls;
-        static uint32_t tb0, ir0, ic0;
+        extern uint32_t gk_tb_reads, gk_irq_n, gk_icalls, gk_icall_hits;
+        static uint32_t tb0, ir0, ic0, ih0;
         if (frames > 0 && getenv("R3V_PERF_MORE"))
-            host_log("perf:   per frame: %.0f timebase reads, %.0f interrupt checks, %.0f indirect calls",
-                     (double)(gk_tb_reads - tb0) / frames, (double)(gk_irq_n - ir0) / frames, (double)(gk_icalls - ic0) / frames);
-        tb0 = gk_tb_reads; ir0 = gk_irq_n; ic0 = gk_icalls;
+            host_log("perf:   per frame: %.0f timebase reads, %.0f interrupt checks, %.0f indirect calls not in the call-site caches (%.0f found there)",
+                     (double)(gk_tb_reads - tb0) / frames, (double)(gk_irq_n - ir0) / frames, (double)(gk_icalls - ic0) / frames,
+                     (double)(gk_icall_hits - ih0) / frames);
+        tb0 = gk_tb_reads; ir0 = gk_irq_n; ic0 = gk_icalls; ih0 = gk_icall_hits;
     }
 
     sw_last = gk_thread_switches;

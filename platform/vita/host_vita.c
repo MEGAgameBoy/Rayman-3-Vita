@@ -5,7 +5,7 @@
  *   input   : Cross=A Square=B Circle=X Triangle=Y L/R=L/R triggers,
  *             Select=Z, Start=Start, left stick=stick, right stick=C-stick
  *   audio   : 48 kHz BGM port, 32 kHz guest audio resampled
- *   files   : ux0:data/r3vita/disc.iso (the user's own Rayman 3 disc image)
+ *   files   : ux0:data/r3vita/*.iso (the user's own Rayman 3 disc image, PAL GRHP41)
  */
 #include "../host.h"
 #include "../audio_out.h"
@@ -17,6 +17,7 @@
 #include <psp2/power.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/io/dirent.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -189,6 +190,23 @@ static void show_messages(uint32_t bg) {
 
 /* ----------------------------------------------------------- logging */
 
+/* The log file is written only with R3V_LOG=1 (config.txt). Until the config
+ * is read, and always, the last lines are kept in memory: they go to the file
+ * once it is open, and to log.txt anyway when there is a fatal error. */
+#define RING_N 96
+static char s_ring[RING_N][200];
+static int s_ring_n, s_log_state = -1;      /* -1: not decided yet, 0: off, 1: on */
+int host_log_on(void) { return s_log_state != 0; }
+static void log_open(int on) {
+    s_log_state = on;
+    if (!on || s_log_fd >= 0) return;
+    s_log_fd = sceIoOpen(DATA_DIR "/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    int first = s_ring_n > RING_N ? s_ring_n - RING_N : 0;
+    for (int i = first; s_log_fd >= 0 && i < s_ring_n; i++) {
+        const char *l = s_ring[i % RING_N];
+        sceIoWrite(s_log_fd, l, (SceSize)strlen(l));
+    }
+}
 static void log_write(const char *pre, const char *fmt, va_list ap) {
     char buf[512];
     int n = snprintf(buf, sizeof buf, "%s", pre);
@@ -196,6 +214,9 @@ static void log_write(const char *pre, const char *fmt, va_list ap) {
     if (n > (int)sizeof buf - 2) n = (int)sizeof buf - 2;
     buf[n++] = '\n';
     if (s_log_fd >= 0) sceIoWrite(s_log_fd, buf, (SceSize)n);
+    {   char *r = s_ring[s_ring_n++ % RING_N];
+        size_t m = (size_t)n < sizeof s_ring[0] - 1 ? (size_t)n : sizeof s_ring[0] - 2;
+        memcpy(r, buf, m); if (r[m - 1] != '\n') r[m++] = '\n'; r[m] = 0; }
     buf[n] = 0;
     sceClibPrintf("[r3vita] %s", buf);                  /* debug console (and emulators) */
     if (s_nmsg < 12) {
@@ -208,6 +229,7 @@ void host_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); log_write("
 
 void host_fatal(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); log_write("FATAL: ", fmt, ap); va_end(ap);
+    if (s_log_fd < 0) log_open(1);                      /* a fatal error is always written down */
     host_log("press START to exit");
     show_messages(0xFF301010u);
     SceCtrlData pad;
@@ -401,17 +423,36 @@ void host_timer_start(void (*fn)(void *), void *arg, uint32_t period_us) {
 
 /* ------------------------------------------------------------- files */
 
-struct host_file { SceUID fd; };
+/* A read or write that fails is tried once more on a newly opened file: after
+ * the Vita has slept, a file opened before can stop working (memory card
+ * adapters especially), and a save written then was lost or half written. */
+struct host_file { SceUID fd; int write; char path[256]; };
 host_file *host_fopen(const char *path, int write) {
     SceUID fd = sceIoOpen(path, write ? (SCE_O_RDWR | SCE_O_CREAT) : SCE_O_RDONLY, 0777);
     if (fd < 0) return NULL;
     host_file *f = malloc(sizeof *f);
-    f->fd = fd;
+    f->fd = fd; f->write = write;
+    snprintf(f->path, sizeof f->path, "%s", path);
     return f;
 }
+static int file_reopen(host_file *f, int r) {
+    static int n;
+    if (n++ < 8) host_log("file: %s failed (%08x), opening it again", f->path, (unsigned)r);
+    sceIoClose(f->fd);
+    f->fd = sceIoOpen(f->path, f->write ? (SCE_O_RDWR | SCE_O_CREAT) : SCE_O_RDONLY, 0777);
+    return f->fd >= 0;
+}
 int64_t host_fsize(host_file *f) { return sceIoLseek(f->fd, 0, SCE_SEEK_END); }
-int64_t host_fread(host_file *f, uint64_t off, void *buf, uint32_t len) { return sceIoPread(f->fd, buf, len, (SceOff)off); }
-int64_t host_fwrite(host_file *f, uint64_t off, const void *buf, uint32_t len) { return sceIoPwrite(f->fd, buf, len, (SceOff)off); }
+int64_t host_fread(host_file *f, uint64_t off, void *buf, uint32_t len) {
+    int r = sceIoPread(f->fd, buf, len, (SceOff)off);
+    if (r != (int)len && file_reopen(f, r)) r = sceIoPread(f->fd, buf, len, (SceOff)off);
+    return r;
+}
+int64_t host_fwrite(host_file *f, uint64_t off, const void *buf, uint32_t len) {
+    int r = sceIoPwrite(f->fd, buf, len, (SceOff)off);
+    if (r != (int)len && file_reopen(f, r)) r = sceIoPwrite(f->fd, buf, len, (SceOff)off);
+    return r;
+}
 void host_fclose(host_file *f) { sceIoClose(f->fd); free(f); }
 
 const char *host_save_dir(void) { return DATA_DIR; }
@@ -497,14 +538,178 @@ void host_membench(void) {
     vita_membench_guest(gk_mem);
 }
 
+/* The disc image: any .iso or .gcm in ux0:data/r3vita (or R3V_DISC) whose
+ * disc ID is GRHP41, the European Rayman 3 this port is made for. What was
+ * found instead goes into s_disc_why for the error screen. */
+static char s_disc_found[256];
+static char s_disc_why[6][80];
+static int s_disc_nwhy;
+static void disc_why(const char *fmt, const char *a, const char *b) {
+    if (s_disc_nwhy < 6) snprintf(s_disc_why[s_disc_nwhy++], sizeof s_disc_why[0], fmt, a, b);
+}
+static int ends_with(const char *n, const char *ext) {
+    size_t a = strlen(n), b = strlen(ext);
+    if (a < b) return 0;
+    for (size_t i = 0; i < b; i++) {
+        char c = n[a - b + i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != ext[i]) return 0;
+    }
+    return 1;
+}
+static int disc_check(const char *path, const char *name) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) { disc_why("%s: cannot be opened%s", name, ""); return 0; }
+    char hdr[0x210]; memset(hdr, 0, sizeof hdr);
+    int got = sceIoRead(fd, hdr, sizeof hdr);
+    sceIoClose(fd);
+    char id[7]; memcpy(id, hdr, 6); id[6] = 0;
+    for (int i = 0; i < 6; i++) if ((unsigned char)id[i] < 32 || (unsigned char)id[i] > 126) id[i] = '?';
+    if (got < (int)sizeof hdr) { disc_why("%s: too small to be a disc image%s", name, ""); return 0; }
+    if (!memcmp(hdr + 0x200, "NKIT", 4)) { disc_why("%s: NKit image, convert it back to a full .iso%s", name, ""); return 0; }
+    if (!strcmp(id, "GRHP41")) return 1;
+    if (!memcmp(id, "GRH", 3)) disc_why("%s: Rayman 3 of another region (%s): the PAL one (GRHP41) is needed", name, id);
+    else disc_why("%s: not Rayman 3 (disc ID %s)", name, id);
+    return 0;
+}
 const char *host_disc_path(void) {
-    /* app0:disc.iso exists only in the self-test demo VPK (no game data) */
-    static const char *names[] = { DATA_DIR "/disc.iso", DATA_DIR "/disc.gcm", DATA_DIR "/GRHP41.iso", DATA_DIR "/GRHE41.iso", "app0:disc.iso" };
-    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+    if (s_disc_found[0]) return s_disc_found;
+    const char *e = getenv("R3V_DISC");
+    if (e && *e) {
+        if (disc_check(e, e)) { snprintf(s_disc_found, sizeof s_disc_found, "%s", e); return s_disc_found; }
+        return NULL;
+    }
+    SceUID d = sceIoDopen(DATA_DIR);
+    if (d >= 0) {
+        SceIoDirent de;
+        while (sceIoDread(d, &de) > 0) {
+            const char *n = de.d_name;
+            if (SCE_S_ISDIR(de.d_stat.st_mode)) continue;
+            if (ends_with(n, ".rvz") || ends_with(n, ".ciso") || ends_with(n, ".gcz") || ends_with(n, ".wbfs") || ends_with(n, ".wia")) {
+                disc_why("%s: compressed image; convert it to .iso with Dolphin%s", n, "");
+                continue;
+            }
+            if (!ends_with(n, ".iso") && !ends_with(n, ".gcm")) continue;
+            char path[300];
+            snprintf(path, sizeof path, DATA_DIR "/%s", n);
+            if (disc_check(path, n)) { snprintf(s_disc_found, sizeof s_disc_found, "%s", path); break; }
+        }
+        sceIoDclose(d);
+    }
+    if (s_disc_found[0]) return s_disc_found;
+    {   /* app0:disc.iso exists only in the self-test demo VPK (no game data) */
         SceIoStat st;
-        if (sceIoGetstat(names[i], &st) >= 0) return names[i];
+        if (sceIoGetstat("app0:disc.iso", &st) >= 0) return "app0:disc.iso";
     }
     return NULL;
+}
+
+/* A message screen before the game starts: the lines, then "X: continue,
+ * START: exit" (or only START for an error the game cannot start with). */
+static void notice(uint32_t bg, const char *const *lines, int can_continue) {
+    for (int k = 0; k < 2; k++) {
+        uint32_t *fb = s_fb[s_fb_cur];
+        for (int i = 0; i < FB_W * FB_H; i++) fb[i] = bg;
+        draw_text(fb, 40, 40, "RAYMAN 3 VITA", 0xFFFFFFFFu);
+        int y = 100;
+        for (int i = 0; lines[i]; i++, y += 28) draw_text(fb, 40, y, lines[i], 0xFFE8E8E8u);
+        draw_text(fb, 40, FB_H - 60, can_continue ? "X: CONTINUE     START: EXIT" : "START: EXIT", 0xFFFFFFFFu);
+        fb_flip();
+    }
+    SceCtrlData pad;
+    do { sceCtrlPeekBufferPositive(0, &pad, 1); sceKernelDelayThread(16000); } while (pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_START));
+    for (;;) {
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        if (pad.buttons & SCE_CTRL_START) sceKernelExitProcess(0);
+        if (can_continue && (pad.buttons & SCE_CTRL_CROSS)) break;
+        sceKernelDelayThread(16000);
+    }
+    for (int k = 0; k < 2; k++) {                       /* back to black for the start of the game */
+        memset(s_fb[s_fb_cur], 0, FB_W * FB_H * 4);
+        fb_flip();
+    }
+}
+
+void host_warning_screen(const char *const *lines) {
+    for (int i = 0; lines[i]; i++) if (*lines[i]) host_log("%s", lines[i]);
+    notice(0xFF302810u, lines, 1);
+}
+
+/* Before the game starts: the disc image (an error without it), the game code
+ * file (a warning, in the self-translating build) and the fourth core (an
+ * error that can be skipped: the game runs without it, slower). */
+static const char *startup_checks(void) {
+    const char *disc = host_disc_path();
+    if (!disc) {
+        const char *l[16]; int n = 0;
+        static char tmp[8][80];
+        l[n++] = "NO RAYMAN 3 DISC IMAGE FOUND.";
+        l[n++] = "";
+        l[n++] = "Copy your own Rayman 3 disc image (PAL / Europe, GRHP41)";
+        l[n++] = "as a .iso file into ux0:data/r3vita/ (any file name).";
+        if (s_disc_nwhy) { l[n++] = ""; l[n++] = "Files found there:"; }
+        for (int i = 0; i < s_disc_nwhy && n < 14; i++) { snprintf(tmp[i], sizeof tmp[i], " %s", s_disc_why[i]); l[n++] = tmp[i]; }
+        l[n] = NULL;
+        for (int i = 0; i < n; i++) host_log("%s", l[i]);
+        notice(0xFF301010u, l, 0);
+    }
+    host_log("disc: %s", disc);
+#ifdef R3V_XLATE
+    {   const char *cf = getenv("R3V_CODE_FILE");
+        SceIoStat st;
+        if (!(cf && !strcmp(cf, "0")) && sceIoGetstat(cf && *cf ? cf : DATA_DIR "/r3v_code.bin", &st) < 0) {
+            static const char *const l[] = {
+                "WARNING: THE GAME CODE FILE IS MISSING.",
+                "",
+                "ux0:data/r3vita/r3v_code.bin was not found. Without it the",
+                "game is translated every time it starts: a longer start and",
+                "a slower game.",
+                "",
+                "Make it on your PC from your disc image with",
+                "build_code_windows.bat (see the guide on the GitHub page),",
+                "then copy it into ux0:data/r3vita/.",
+                "",
+                "(R3V_CODE_FILE=0 in config.txt hides this message.)",
+                NULL };
+            host_log("warning: no game code file (r3v_code.bin)");
+            notice(0xFF302810u, l, 1);
+        }
+    }
+#endif
+    {   SceIoStat st;
+        if (sceIoGetstat("ur0:data/libshacccg.suprx", &st) < 0 && sceIoGetstat("ur0:data/external/libshacccg.suprx", &st) < 0) {
+            static const char *const l[] = {
+                "THE SHADER COMPILER (libshacccg.suprx) IS MISSING.",
+                "",
+                "Without ur0:data/libshacccg.suprx the game can only draw with",
+                "the CPU, which is far too slow to play.",
+                "",
+                "To install it: install and run the ShaRKBR33D app (it gets the",
+                "file for you), then start the game again.",
+                NULL };
+            host_log("error: no ur0:data/libshacccg.suprx (shader compiler)");
+            notice(0xFF301010u, l, 1);
+        }
+    }
+    {   const char *c3 = getenv("R3V_CORE3");
+        if (!(c3 && atoi(c3) == 0) && !host_core3_open()) {
+            static const char *const l[] = {
+                "THE CAPUNLOCKER PLUGIN IS MISSING.",
+                "",
+                "The game uses the Vita's fourth CPU core, which only the",
+                "CapUnlocker plugin opens. Without it the game runs slower.",
+                "",
+                "To install it: copy CapUnlocker.skprx into ur0:tai/, add the line",
+                "  ur0:tai/CapUnlocker.skprx",
+                "under *KERNEL in ur0:tai/config.txt, then restart the Vita.",
+                "",
+                "(R3V_CORE3=0 in config.txt hides this message.)",
+                NULL };
+            host_log("error: the CapUnlocker plugin is missing (fourth core closed)");
+            notice(0xFF301010u, l, 1);
+        }
+    }
+    return disc;
 }
 
 /* ------------------------------------------------------------- input */
@@ -598,176 +803,108 @@ void host_audio_push(const int16_t *s, int frames, int rate) {
 /* ux0:data/r3vita/config.txt: one NAME=value per line, set as environment
  * variables before anything reads them (the same switches as on desktop,
  * e.g. R3V_GL_XF=0 to transform vertices on the CPU). '#' starts a comment. */
-/* Written on first run so the settings are easy to find; every line commented out. */
+/* Written on first run, and again when it comes from an older version (see
+ * load_config). Only the settings a player may want; the others (docs/SETTINGS.md)
+ * still work when added by hand. Every value is the default. */
+#define CONFIG_VERSION_LINE "# Rayman 3 Vita settings, version 2\n"
 static const char k_config_template[] =
-    "# r3vita settings. One NAME=value per line; lines starting with # are ignored.\n"
-    "# Remove the # in front of a setting to turn it on.\n"
+    CONFIG_VERSION_LINE
+    "# One setting per line: NAME=value. Change the value after the = sign.\n"
+    "# A line starting with # is a comment. Delete this file to get the defaults back.\n"
     "\n"
-    "# Vertex transform on the CPU (0, the default: faster on the Vita) or in GPU\n"
-    "# shaders (1, slower in heavy scenes for now). The GPU transform is checked\n"
-    "# against the CPU one on the first 3D frames and the log says which one runs\n"
-    "#R3V_GL_XF=0\n"
+    "# Log file for bug reports (ux0:data/r3vita/log.txt): 1 = write it, 0 = don't\n"
+    "R3V_LOG=0\n"
     "\n"
-    "# Older fog depth method (for comparison)\n"
-    "#R3V_FOG_FRAGCOORD=1\n"
+    "# Highest frame rate: 30, 20, or 0 for the game's own 60 Hz timing\n"
+    "R3V_FPS_LIMIT=30\n"
     "\n"
-    "# Compile shaders with reduced precision (faster, but broke the 3D before)\n"
-    "#R3V_SHADER_FAST=1\n"
+    "# Frameskip: 0 = off, 1 to 4 = draw one frame in 2 to 5, auto = only when\n"
+    "# drawing is what slows the game down\n"
+    "R3V_FRAMESKIP=0\n"
     "\n"
-    "# Render the 3D at 2x resolution (sharper, slower)\n"
-    "#R3V_GL_SCALE=2\n"
+    "# Widescreen: game = follow the game's own screen option (16:9 in the game's\n"
+    "# options menu turns it on), 1 = always 16:9, 0 = always 4:3\n"
+    "R3V_WIDESCREEN=game\n"
     "\n"
-    "# The GPU transform is checked against the CPU one on the first 3D frames and\n"
-    "# the first variant that matches is kept. To skip the check: R3V_XF_PROBE=0.\n"
-    "# To force a variant: R3V_XF_VARIANT=1 (client-side indices) or 2 (float attributes)\n"
-    "#R3V_XF_PROBE=0\n"
+    "# Effects made of small copies of the picture (the swamp) updated every n-th\n"
+    "# frame: 1 = every frame (slower there), 2 = every other frame\n"
+    "R3V_COPY_EVERY=2\n"
     "\n"
-    "# Analog sticks: response curve (1.0 = linear; higher = finer control of small\n"
-    "# tilts) and round dead zone (of 128)\n"
-    "#R3V_STICK_CURVE=1.5\n"
-    "#R3V_STICK_DEADZONE=12\n"
+    "# Fourth CPU core (needs the CapUnlocker plugin): 1 = use it, 0 = don't (and\n"
+    "# don't warn about the plugin)\n"
+    "R3V_CORE3=1\n"
     "\n"
-    "# Speed switches, all on by default; set to 0 to compare:\n"
-    "#  R3V_GX_THREAD: GPU commands on their own core, beside the game\n"
-    "#  R3V_WORKERS: helper threads for the vertex work (number)\n"
-    "#  R3V_FAST: one-pass vertex path for the CPU transform\n"
-    "#R3V_GX_THREAD=0\n"
-    "#R3V_WORKERS=0\n"
-    "#R3V_FAST=0\n"
+    "# 3D resolution: 1 = the GameCube's, 2 = twice as sharp (slower)\n"
+    "R3V_GL_SCALE=1\n"
     "\n"
-    "# Memory for the translated code: vm (a VM block, the default) or kubridge (an\n"
-    "# ordinary executable block; needs the kubridge plugin; measured no faster)\n"
-    "#R3V_CODEMEM=kubridge\n"
+    "# Sound: 1 = on, 0 = off\n"
+    "R3V_AX=1\n"
     "\n"
-    "# Start-up memory timings in the log (about 2 seconds)\n"
-    "#R3V_MEMBENCH=1\n"
+    "# Sound buffer in milliseconds (more = fewer crackles, more delay; 40 to 500)\n"
+    "R3V_AUDIO_LATENCY=150\n"
     "\n"
-    "# Game code file made on a PC (build_code_windows.bat): 0 = translate the\n"
-    "# game even when ux0:data/r3vita/r3v_code.bin is there; or another path\n"
-    "#R3V_CODE_FILE=0\n"
+    "# When the game runs below full speed: 1 = play the sound slower at the same\n"
+    "# pitch (can sound warbly), 0 = let it break up\n"
+    "R3V_AUDIO_STRETCH=0\n"
     "\n"
-    "# Time profile of the game's functions in the log (costs a few %); 1 = on\n"
-    "#R3V_PROFILE=1\n"
-    "\n"
-    "# CPU performance counters of the game thread in the log; 0 = off\n"
-    "#R3V_PMU=0\n"
-    "\n"
-    "# The game's main thread on core 0 with the other game threads; 0 = not pinned\n"
-    "#R3V_PIN_GAME=0\n"
-    "\n"
-    "# Sound (AX audio emulation); 0 = silent\n"
-    "#R3V_AX=0\n"
-    "\n"
-    "# Audio stretch (off by default): when the game runs slower than full speed,\n"
-    "# play the sound slower at the same pitch instead of letting it break up.\n"
-    "# 1 = on (it can sound warbly)\n"
-    "#R3V_AUDIO_STRETCH=1\n"
-    "\n"
-    "# Sound buffer in milliseconds (more = fewer dropouts, more delay; 40 to 500)\n"
-    "#R3V_AUDIO_LATENCY=150\n"
-    "\n"
-    "# Sound emulation on the game's own core instead of core 2\n"
-    "#R3V_DSP_THREAD=0\n"
-    "\n"
-    "# Widescreen: 16:9 (1, the default) or the game's original 4:3 picture (0).\n"
-    "# Turns on the game's own 16:9 mode with the published corrections for it\n"
-    "#R3V_WIDESCREEN=1\n"
-    "\n"
-    "# Frame rate limit (default 30): a frame that takes a little longer is shown\n"
-    "# as soon as it is ready. auto = 30, and a steady 20 in scenes too heavy for\n"
-    "# 30. 0 = the original 60 Hz timing (the game itself runs up to 60 fps).\n"
-    "# Example for 40: change the line below to R3V_FPS_LIMIT=40 (no # in front)\n"
-    "#R3V_FPS_LIMIT=30\n"
-    "\n"
-    "# Frameskip: draw only one frame in n+1 (1 = every other frame, up to 4), or\n"
-    "# auto (skips every other frame only while drawing is what slows the game\n"
-    "# down). It saves graphics work only: the game's own code still runs every\n"
-    "# frame, so where that is the limit (most heavy scenes) it shows fewer frames\n"
-    "# without making the game faster\n"
-    "#R3V_FRAMESKIP=auto\n"
-    "\n"
-    "# Small copies of the picture (some areas make about 60 per frame) made all\n"
-    "# together instead of one by one, each of which stalled the graphics.\n"
-    "# 0 = one by one, as before (if an effect looks wrong with this)\n"
-    "#R3V_DEFER_COPIES=0\n"
-    "\n"
-    "# Small copies repeated from the frame before (the swamp makes 60 a frame)\n"
-    "# made only every n-th frame (default 2; up to 8); in between their textures\n"
-    "# keep the last copy. Faster there; an effect then updates less often.\n"
-    "# 1 = every frame, as before\n"
-    "#R3V_COPY_EVERY=1\n"
-    "\n"
-    "# The fourth CPU core belongs to the system unless a plugin opens it\n"
-    "# (CapUnlocker or CoreUnlocker80000H under *KERNEL in ur0:tai/config.txt);\n"
-    "# when open, a second vertex worker runs there. 0 = don't use it\n"
-    "#R3V_CORE3=0\n"
-    "\n"
-    "# Scenes per frame the GPU may queue for each picture buffer (1 to 8): more\n"
-    "# lets the graphics thread go on while the GPU finishes copies of the picture\n"
-    "#R3V_RT_SCENES=8\n"
-    "\n"
-    "# Debug view (for finding rendering problems):\n"
-    "# 0 normal, 1 no fog, 2 vertex colour only, 3 texture only, 4 white, 5 no depth test\n"
-    "#R3V_GL_VIEW=0\n";
+    "# Analog sticks: response curve (1.0 = straight; higher = finer small tilts)\n"
+    "# and dead zone (of 128)\n"
+    "R3V_STICK_CURVE=1.5\n"
+    "R3V_STICK_DEADZONE=12\n";
 
-/* CONFIG_UPGRADE_BEGIN */
-static void cfg_put(char **buf, size_t *n, size_t *cap, const char *s, size_t len) {
-    if (*n + len + 1 > *cap) {
-        size_t c = (*n + len + 1) * 2;
-        char *b = realloc(*buf, c);
-        if (!b) return;
-        *buf = b; *cap = c;
-    }
-    memcpy(*buf + *n, s, len);
-    *n += len;
-    (*buf)[*n] = 0;
-}
+/* settings whose meaning changed: not carried over from an older config */
+static const char *const k_config_reset[] = { "R3V_WIDESCREEN=", NULL };
 
-/* Text to append to an existing config so settings added by a newer version show
- * up: every template setting whose "NAME=" appears nowhere in the file, with the
- * comment lines of its paragraph. Returns NULL when nothing is missing. */
-static char *config_missing(const char *have, int *count) {
-    char *out = NULL;
-    size_t n = 0, cap = 0;
-    const char *blk = NULL;
-    int blk_sent = 0;
-    *count = 0;
-    for (const char *p = k_config_template; *p;) {
-        const char *e = strchr(p, '\n');
-        size_t len = e ? (size_t)(e - p + 1) : strlen(p);
-        if (len == 1) { blk = NULL; blk_sent = 0; p += len; continue; }   /* blank line: new paragraph */
-        if (!blk) blk = p;
-        const char *nm = p[0] == '#' ? p + 1 : p;
-        const char *eq = memchr(nm, '=', len - (size_t)(nm - p));
-        if (!strncmp(nm, "R3V_", 4) && eq && (size_t)(eq - nm) < 63) {
-            char key[64];
-            size_t kl = (size_t)(eq - nm) + 1;               /* "NAME=" */
-            memcpy(key, nm, kl);
-            key[kl] = 0;
-            if (!strstr(have, key)) {
-                if (!out) {
-                    static const char hdr[] = "\n\n# ---- Settings added by a newer version of r3vita ----\n";
-                    cfg_put(&out, &n, &cap, hdr, sizeof hdr - 1);
-                }
-                if (!blk_sent) {
-                    if (*count) cfg_put(&out, &n, &cap, "\n", 1);
-                    for (const char *q = blk; q < p;) {   /* the paragraph's comments, not its other settings */
-                        const char *qe = strchr(q, '\n');
-                        size_t ql = (size_t)(qe - q + 1);
-                        if (strncmp(q, "#R3V_", 5)) cfg_put(&out, &n, &cap, q, ql);
-                        q += ql;
-                    }
-                    blk_sent = 1;
-                }
-                cfg_put(&out, &n, &cap, p, len);
-                ++*count;
-            }
+/* An older config (no version line, or another one): kept as config_old.txt and
+ * replaced with the template, with the values the player had turned on for the
+ * template's settings; other settings they had turned on go at the end. */
+static void config_rewrite(const char *have) {
+    FILE *o = fopen(DATA_DIR "/config_old.txt", "w");
+    if (o) { fputs(have, o); fclose(o); }
+    size_t cap = sizeof k_config_template + strlen(have) + 256, n = 0;
+    char *out = malloc(cap);
+    if (!out) return;
+    char extra[4096]; size_t ne = 0; extra[0] = 0;
+    /* the player's active NAME=value lines */
+    char names[64][40]; char vals[64][96]; int nv = 0;
+    for (const char *p = have; *p && nv < 64;) {
+        const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p) : strlen(p);
+        while (len && (p[len - 1] == '\r' || p[len - 1] == ' ')) len--;
+        const char *eq = memchr(p, '=', len);
+        if (!strncmp(p, "R3V_", 4) && eq && (size_t)(eq - p) < 39) {
+            size_t kl = (size_t)(eq - p);
+            memcpy(names[nv], p, kl); names[nv][kl] = 0;
+            size_t vl = len - kl - 1 < 95 ? len - kl - 1 : 95;
+            memcpy(vals[nv], eq + 1, vl); vals[nv][vl] = 0;
+            int reset = 0;
+            for (int r = 0; k_config_reset[r]; r++) if (!strncmp(p, k_config_reset[r], strlen(k_config_reset[r]))) reset = 1;
+            if (!reset) nv++;
         }
+        p += e ? (size_t)(e - p) + 1 : strlen(p);
+    }
+    for (const char *p = k_config_template; *p;) {
+        const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p + 1) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        int done = 0;
+        if (!strncmp(p, "R3V_", 4) && eq)
+            for (int i = 0; i < nv; i++)
+                if (strlen(names[i]) == (size_t)(eq - p) && !strncmp(p, names[i], (size_t)(eq - p))) {
+                    n += (size_t)snprintf(out + n, cap - n, "%s=%s\n", names[i], vals[i]);
+                    names[i][0] = 0; done = 1; break;
+                }
+        if (!done) { memcpy(out + n, p, len); n += len; out[n] = 0; }
         p += len;
     }
-    return out;
+    for (int i = 0; i < nv; i++)
+        if (names[i][0] && ne + strlen(names[i]) + strlen(vals[i]) + 4 < sizeof extra)
+            ne += (size_t)snprintf(extra + ne, sizeof extra - ne, "%s=%s\n", names[i], vals[i]);
+    if (ne && n + ne + 64 < cap) n += (size_t)snprintf(out + n, cap - n, "\n# Other settings\n%s", extra);
+    FILE *f = fopen(DATA_DIR "/config.txt", "w");
+    if (f) { fputs(out, f); fclose(f); }
+    free(out);
+    host_log("config: config.txt was from an older version: rewritten with your settings (the old one is config_old.txt)");
 }
-/* CONFIG_UPGRADE_END */
+
 
 static void load_config(void) {
     FILE *f = fopen(DATA_DIR "/config.txt", "r");
@@ -775,20 +912,14 @@ static void load_config(void) {
         if ((f = fopen(DATA_DIR "/config.txt", "w"))) { fputs(k_config_template, f); fclose(f); }
         return;
     }
-    {   /* add the settings this version knows and the file doesn't mention */
+    {   /* a config from an older version: rewritten (config_rewrite) */
         char *have = malloc(65536);
         if (have) {
             size_t got = fread(have, 1, 65535, f);
             have[got] = 0;
             fclose(f);
             f = NULL;
-            int count;
-            char *add = got < 65535 ? config_missing(have, &count) : NULL;
-            if (add) {
-                FILE *a = fopen(DATA_DIR "/config.txt", "a");
-                if (a) { fputs(add, a); fclose(a); host_log("config: %d new settings added to config.txt (commented out)", count); }
-                free(add);
-            }
+            if (strncmp(have, CONFIG_VERSION_LINE, strlen(CONFIG_VERSION_LINE)) && got < 65535) config_rewrite(have);
             free(have);
         }
         if (f) rewind(f);
@@ -815,7 +946,7 @@ static void load_config(void) {
         }
     }
     fclose(f);
-    if (!active) host_log("config: no setting is turned on in " DATA_DIR "/config.txt (%d lines start with #: remove the # to use one)", commented);
+    (void)active; (void)commented;
 }
 
 void host_init(int argc, char **argv) {
@@ -830,7 +961,6 @@ void host_init(int argc, char **argv) {
     scePowerSetGpuXbarClockFrequency(166);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceIoMkdir(DATA_DIR, 0777);
-    s_log_fd = sceIoOpen(DATA_DIR "/log.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
     {   /* first lines of every log: build and memory left after the heap was reserved */
         SceKernelFreeMemorySizeInfo mi;
         mi.size = sizeof mi;
@@ -844,6 +974,8 @@ void host_init(int argc, char **argv) {
                  scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
     }
     load_config();
+    {   const char *lg = getenv("R3V_LOG");
+        log_open(lg ? atoi(lg) != 0 : 0); }
 #ifdef R3V_XLATE
     exec_reserve();
 #endif
@@ -861,13 +993,7 @@ void host_shutdown(void) { if (s_log_fd >= 0) sceIoClose(s_log_fd); }
 
 int main(int argc, char **argv) {
     host_init(argc, argv);
-    const char *disc = host_disc_path();
-    if (!disc) {
-        host_log("No disc image found.");
-        host_log("Copy your own Rayman 3 GameCube disc image");
-        host_log("to ux0:data/r3vita/disc.iso and start again.");
-        host_fatal("disc image missing");
-    }
+    const char *disc = startup_checks();
     if (!gc_boot(disc)) host_fatal("boot failed, see ux0:data/r3vita/log.txt");
     s_nmsg = 0;
     gc_run();

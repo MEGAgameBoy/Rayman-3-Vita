@@ -392,33 +392,37 @@ int gc_vi_pull(uint64_t now) {
     return 1;
 }
 
-/* Widescreen (R3V_WIDESCREEN, default 1): the game has a 16:9 option of its
- * own, but on its own it leaves the picture squeezed, text stretched and some
- * objects missing at the sides. This turns it on and applies the corrections
- * published for this version as "16:9 Aspect Ratio Fix" (RibShark, Dolphin
- * wiki): three scale factors set to 1. The game's flag also takes the path the
- * fix's branch patch would force. The renderer then shows the picture 16:9
- * (the video player's films stay 4:3). Only for GRHP41, and only if the
- * values found are the expected ones. */
+/* Widescreen. The game has a 16:9 option of its own (its flag at 805D873C),
+ * but on its own it leaves the picture squeezed, text stretched and some
+ * objects missing at the sides. With that option on, this applies the
+ * corrections published for this version as "16:9 Aspect Ratio Fix" (RibShark,
+ * Dolphin wiki): three scale factors set to 1 (and back to the game's values
+ * when the option is turned off again), and the renderer shows the picture
+ * 16:9 (the video player's films stay 4:3). R3V_WIDESCREEN: game (the default)
+ * follows the game's option, 1 = always 16:9 (the option is kept on), 0 =
+ * always 4:3 (the option is kept off). Only for GRHP41, and only if the values
+ * found are the expected ones. */
 int gc_widescreen;
-static int s_ws = -1;
+static int s_ws_mode = -2;                  /* -1 follow the game, 0 always off, 1 always on; -2 not set up */
+static int s_ws_ok, s_ws_last = -1;
 static void ws_apply(void) {
-    if (s_ws < 0) {
+    if (s_ws_mode == -2) {
         const char *e = getenv("R3V_WIDESCREEN");
-        s_ws = !e || atoi(e) != 0;
-        if (s_ws) {
-            char id[7]; gc_disc_game_id(id);
-            if (strcmp(id, "GRHP41") || MR32(0x805D9F70u) != 0x3F400000u || MR32(0x805DADB8u) != 0x3F400000u ||
-                MR32(0x805DAE98u) != 0x3FA66666u) {
-                host_log("widescreen: not available for this version of the game");
-                s_ws = 0;
-            } else host_log("widescreen: on (16:9)");
-        }
-        gc_widescreen = s_ws;
+        s_ws_mode = !e || !*e || !strcmp(e, "game") ? -1 : atoi(e) != 0;
+        char id[7]; gc_disc_game_id(id);
+        s_ws_ok = !strcmp(id, "GRHP41") && MR32(0x805D9F70u) == 0x3F400000u && MR32(0x805DADB8u) == 0x3F400000u &&
+                  MR32(0x805DAE98u) == 0x3FA66666u;
+        if (!s_ws_ok) host_log("widescreen: not available for this version of the game");
+        else host_log("widescreen: %s", s_ws_mode < 0 ? "follows the game's screen option" : s_ws_mode ? "always on (16:9)" : "always off (4:3)");
     }
-    if (!s_ws) return;
-    MW32(0x805D9F70u, 0x3F800000u); MW32(0x805DADB8u, 0x3F800000u); MW32(0x805DAE98u, 0x3F800000u);
-    MW32(0x805D873Cu, 1);                       /* the game's own 16:9 option */
+    if (!s_ws_ok) { gc_widescreen = 0; return; }
+    if (s_ws_mode >= 0) MW32(0x805D873Cu, (uint32_t)s_ws_mode);        /* the game's own option, held */
+    int on = MR32(0x805D873Cu) == 1;
+    if (on) { MW32(0x805D9F70u, 0x3F800000u); MW32(0x805DADB8u, 0x3F800000u); MW32(0x805DAE98u, 0x3F800000u); }
+    else if (s_ws_last == 1) { MW32(0x805D9F70u, 0x3F400000u); MW32(0x805DADB8u, 0x3F400000u); MW32(0x805DAE98u, 0x3FA66666u); }
+    if (on != s_ws_last && s_ws_last >= 0) host_log("widescreen: %s (the game's option)", on ? "16:9" : "4:3");
+    s_ws_last = on;
+    gc_widescreen = on;
 }
 
 void gc_vi_tick(uint64_t now) {
@@ -698,6 +702,59 @@ static uint32_t rtc_seconds(void) {
     return 0x2F000000u + (uint32_t)(host_time_us() / 1000000u);
 }
 
+/* ---- the I/O thread: disc reads and memory card writes off the game thread.
+ * On the GameCube a disc read is a DMA the drive does while the game goes on;
+ * here it was a file read on the game thread, and when the Vita's memory card
+ * was slow to answer (a few times a minute, 50-400 ms) the whole game stopped
+ * for it (round 26's log: "game thread blocked reading 8.4%" with 9 reads).
+ * Now the read runs on this thread and the drive's interrupt comes when it is
+ * done (R3V_DISC_ASYNC=0: on the game thread, as before). The memory card's
+ * changes are written to its file here too. */
+static host_sema *s_io_wake;
+static volatile int s_io_di_req, s_io_di_done;
+static struct { uint64_t off; uint32_t len, mar; } s_io_di;
+static volatile int s_io_card_req;
+static struct { host_file *file; uint32_t off, len; uint8_t *buf; } s_io_card;
+static int s_disc_async = -1;
+uint64_t gc_disc_us, gc_disc_bytes, gc_disc_max_us;     /* stats: time reading the disc image, longest read */
+uint32_t gc_disc_reads;
+uint64_t gc_card_write_us, gc_card_write_max_us;
+static void io_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        host_sema_wait(s_io_wake);
+        if (__atomic_load_n(&s_io_di_req, __ATOMIC_ACQUIRE)) {
+            uint64_t t0 = host_time_us();
+            if (!gc_disc_read(s_io_di.off, gk_mem + s_io_di.mar, s_io_di.len))
+                host_log("DI: read failed off=%llx len=%x", (unsigned long long)s_io_di.off, (unsigned)s_io_di.len);
+            uint64_t t = host_time_us() - t0;
+            gc_disc_us += t; if (t > gc_disc_max_us) gc_disc_max_us = t;
+            __atomic_store_n(&s_io_di_req, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&s_io_di_done, 1, __ATOMIC_RELEASE);
+            gk_irq_flag = 1;                     /* the game thread finishes the command (gc_tick) */
+        }
+        if (__atomic_load_n(&s_io_card_req, __ATOMIC_ACQUIRE)) {
+            uint64_t t0 = host_time_us();
+            if (host_fwrite(s_io_card.file, s_io_card.off, s_io_card.buf, s_io_card.len) != (int64_t)s_io_card.len)
+                host_log("memory card: writing the card file failed (offset %x, %u bytes)", (unsigned)s_io_card.off, (unsigned)s_io_card.len);
+            uint64_t t = host_time_us() - t0;
+            gc_card_write_us += t; if (t > gc_card_write_max_us) gc_card_write_max_us = t;
+            __atomic_store_n(&s_io_card_req, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+static int io_start(void) {
+    if (s_disc_async < 0) {
+        const char *e = getenv("R3V_DISC_ASYNC");
+        s_disc_async = !e || atoi(e) != 0;
+        if (s_disc_async) {
+            s_io_wake = host_sema_create(0);
+            host_helper_create(io_main, NULL, 64 * 1024, host_core3_open() ? 3 : 2);
+        }
+    }
+    return s_disc_async;
+}
+
 /* ---- memory card (EXI channel 0 = slot A, channel 1 = slot B; device 0)
  * Command set as used by the SDK's CARD library: 0x00 ID, 0x83 status,
  * 0x89 clear status, 0x81 interrupt enable, 0x52 read array (address in 4
@@ -721,7 +778,10 @@ typedef struct {
     int dirty;
     uint32_t dlo, dhi;    /* changed bytes not yet in the file */
     uint64_t dtime;       /* when they last changed */
+    uint64_t atime;       /* the last command of any kind */
+    uint8_t *wbuf;        /* copy of the changes being written (I/O thread) */
 } mcard;
+static int s_card_busy;   /* the PS button is blocked: a save is going on */
 static mcard s_card[2];
 
 static void be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
@@ -821,24 +881,46 @@ static void card_init(int slot) {
  * time in the middle of a save and left the card half written ("corrupted").
  * The changed range goes to the file once the card has been quiet for 0.3 s
  * (gc_card_flush, from the video refresh), in one write. */
+/* The PS button stays blocked from the first change until the card has been
+ * quiet for 2 s and everything is in the file: a save is many steps, and the
+ * gaps between them could be longer than 0.3 s (the button came back in the
+ * middle of a save). The file is written on the I/O thread (a write could
+ * take tens of ms on the game thread). */
 static void card_mark(mcard *c, uint32_t lo, uint32_t n) {
     if (lo >= CARD_SIZE) return;
     uint32_t hi = lo + n > CARD_SIZE ? CARD_SIZE : lo + n;
-    if (!c->dirty) { c->dlo = lo; c->dhi = hi; if (!s_card[0].dirty && !s_card[1].dirty) host_busy(1); }
+    if (!c->dirty) { c->dlo = lo; c->dhi = hi; }
     else { if (lo < c->dlo) c->dlo = lo; if (hi > c->dhi) c->dhi = hi; }
+    if (!s_card_busy) { s_card_busy = 1; host_busy(1); }
     c->dirty = 1;
-    c->dtime = host_time_us();
+    c->dtime = c->atime = host_time_us();
 }
-static void card_flush(mcard *c) {
+static void card_flush(mcard *c, int now) {
     if (!c->dirty) return;
-    if (c->file) host_fwrite(c->file, c->dlo, c->data + c->dlo, c->dhi - c->dlo);
+    if (c->file) {
+        while (__atomic_load_n(&s_io_card_req, __ATOMIC_ACQUIRE)) host_sleep_us(500);   /* the last write first */
+        if (!now && io_start()) {
+            if (!c->wbuf) c->wbuf = (uint8_t *)malloc(CARD_SIZE);
+            memcpy(c->wbuf, c->data + c->dlo, c->dhi - c->dlo);
+            s_io_card.file = c->file; s_io_card.off = c->dlo; s_io_card.len = c->dhi - c->dlo; s_io_card.buf = c->wbuf;
+            __atomic_store_n(&s_io_card_req, 1, __ATOMIC_RELEASE);
+            host_sema_post(s_io_wake);
+        } else if (host_fwrite(c->file, c->dlo, c->data + c->dlo, c->dhi - c->dlo) != (int64_t)(c->dhi - c->dlo))
+            host_log("memory card: writing the card file failed");
+    }
     c->dirty = 0;
-    if (!s_card[0].dirty && !s_card[1].dirty) host_busy(0);       /* the PS button again */
 }
 void gc_card_flush(int force) {
+    uint64_t now = host_time_us();
     for (int i = 0; i < 2; i++) {
         mcard *c = &s_card[i];
-        if (c->dirty && (force || host_time_us() - c->dtime > 300000)) card_flush(c);
+        if (c->dirty && (force || now - c->dtime > 300000)) card_flush(c, force);
+    }
+    if (force) while (__atomic_load_n(&s_io_card_req, __ATOMIC_ACQUIRE)) host_sleep_us(500);
+    if (s_card_busy && !s_card[0].dirty && !s_card[1].dirty && !__atomic_load_n(&s_io_card_req, __ATOMIC_ACQUIRE) &&
+        (force || (now - s_card[0].atime > 2000000 && now - s_card[1].atime > 2000000))) {
+        s_card_busy = 0;
+        host_busy(0);                           /* the PS button again */
     }
 }
 
@@ -896,6 +978,7 @@ static void card_deselect(int slot) {
     default: break;
     }
     if (c->dirty) c->dtime = host_time_us();
+    c->atime = host_time_us();
     if (done_irq && c->int_enabled) {               /* program/erase finished: card interrupt */
         exi_ch *e = &s_exi[slot];
         e->csr |= 0x2;                              /* EXIINT */
@@ -1000,10 +1083,30 @@ void gc_exi_write(uint32_t off, uint32_t v, int size) {
 /* ================================================================== DI */
 
 static uint32_t s_di[10];   /* SR CVR CMD0 CMD1 CMD2 MAR LEN CR IMM CFG */
-uint64_t gc_disc_us, gc_disc_bytes;        /* stats: time the game thread spent reading the disc image */
-uint32_t gc_disc_reads;
+static int s_di_busy;       /* a read is on the I/O thread */
+uint64_t gc_disc_wait_us;   /* stats: time the game thread waited for the disc (reads on it, or polling a busy drive) */
+
+static void di_done(void) {
+    if (s_di[7] & 2) s_di[6] = 0;                  /* DMA transfers always complete */
+    s_di[7] &= ~1u;
+    s_di[0] |= 0x10;                               /* TCINT */
+    if (s_di[0] & 0x08) gc_raise(IRQ_DI, 1);
+}
+/* the read on the I/O thread is done: the command ends (from gc_tick) */
+static void di_check(void) {
+    if (!s_di_busy || !__atomic_load_n(&s_io_di_done, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_io_di_done, 0, __ATOMIC_RELAXED);
+    s_di_busy = 0;
+    s_di[5] = s_io_di.mar + s_io_di.len;
+    s_di[6] = 0;
+    di_done();
+}
 
 static void di_command(void) {
+    while (s_di_busy) {                            /* (a new command before the last read ended: let it end) */
+        di_check();
+        if (s_di_busy) host_sleep_us(100);
+    }
     uint32_t cmd = s_di[2];
     switch (cmd >> 24) {
     case 0xA8: {                                   /* read */
@@ -1014,9 +1117,18 @@ static void di_command(void) {
             off = 0; len = 0x20;
         }
         if (mar + len > GK_MEM1_SIZE) len = GK_MEM1_SIZE - mar;
-        uint64_t t0 = host_time_us();
-        if (!gc_disc_read(off, gk_mem + mar, len)) host_log("DI: read failed off=%llx len=%x", (unsigned long long)off, (unsigned)(len));
-        gc_disc_us += host_time_us() - t0; gc_disc_bytes += len; gc_disc_reads++;
+        gc_disc_bytes += len; gc_disc_reads++;
+        if (io_start()) {
+            s_io_di.off = off; s_io_di.len = len; s_io_di.mar = mar;
+            s_di_busy = 1;
+            __atomic_store_n(&s_io_di_req, 1, __ATOMIC_RELEASE);
+            host_sema_post(s_io_wake);
+        } else {
+            uint64_t t0 = host_time_us();
+            if (!gc_disc_read(off, gk_mem + mar, len)) host_log("DI: read failed off=%llx len=%x", (unsigned long long)off, (unsigned)(len));
+            uint64_t t = host_time_us() - t0;
+            gc_disc_us += t; gc_disc_wait_us += t; if (t > gc_disc_max_us) gc_disc_max_us = t;
+        }
         if (s_trace > 0) {
             const char *gc_disc_file_at(uint64_t off, uint32_t *rel);
             uint32_t rel = 0; const char *f = gc_disc_file_at(off, &rel);
@@ -1025,6 +1137,7 @@ static void di_command(void) {
                 host_log("DI read %s +0x%x len 0x%x -> %08x", f ? f : "(system area)", (unsigned)(f ? rel : off), (unsigned)len, (unsigned)mar);
             last_f = f; last_end = off + len;
         }
+        if (s_di_busy) return;                     /* ends in di_check */
         s_di[5] = mar + len;
         s_di[6] = 0;
         break;
@@ -1041,14 +1154,20 @@ static void di_command(void) {
     case 0xE3: case 0xE4: case 0xAB: break;        /* stop motor, audio cfg, seek */
     default: LOG_ONCE("DI: unhandled command %08x", (unsigned)cmd); break;
     }
-    if (s_di[7] & 2) s_di[6] = 0;                  /* DMA transfers always complete */
-    s_di[7] &= ~1u;
-    s_di[0] |= 0x10;                               /* TCINT */
-    if (s_di[0] & 0x08) gc_raise(IRQ_DI, 1);
+    di_done();
 }
 
 uint32_t gc_di_read(uint32_t off, int size) {
     (void)size;
+    if (s_di_busy) {                               /* the game polls the drive: finish if the read is done */
+        di_check();
+        if (s_di_busy && (off == 0x1C || off == 0x00)) {     /* still busy: a short wait, not a hot loop */
+            uint64_t t0 = host_time_us();
+            host_sleep_us(200);
+            di_check();
+            gc_disc_wait_us += host_time_us() - t0;
+        }
+    }
     if (off / 4 < 10) return off == 0x04 ? (s_di[1] & ~1u) : s_di[off / 4];  /* lid closed */
     return 0;
 }
@@ -1457,9 +1576,45 @@ static void trace(const char *dir, uint32_t ea, uint32_t v, int size) {
 
 uint32_t gk_lc_access, gk_lc_dma_bytes;     /* stats */
 static uint32_t mmio_read_(uint32_t ea, int size);
-static uint32_t mmio_read(uint32_t ea, int size) { PROF_IN(PROF_HW); uint32_t v = mmio_read_(ea, size); PROF_OUT(); return v; }
+/* R3V_REG_STATS=1: the log's perf report lists the registers the game reads
+ * and writes most (each one counted by address and direction). */
+static int s_reg_stats = -1;
+static struct { uint32_t key, n; } s_reg_cnt[256];
+static void reg_count(uint32_t ea, int w) {
+    uint32_t k = (ea & ~3u) | (uint32_t)w, h = ((k >> 2) * 2654435761u) >> 24;
+    for (int i = 0; i < 256; i++, h = (h + 1) & 255)
+        if (s_reg_cnt[h].key == k || !s_reg_cnt[h].key) { s_reg_cnt[h].key = k; s_reg_cnt[h].n++; return; }
+}
+static void reg_report(void) {
+    if (s_reg_stats <= 0) return;
+    char line[512]; int len = 0;
+    uint32_t total = 0;
+    for (int i = 0; i < 256; i++) total += s_reg_cnt[i].n;
+    for (int k = 0; k < 10; k++) {
+        int best = -1;
+        for (int i = 0; i < 256; i++) if (s_reg_cnt[i].n && (best < 0 || s_reg_cnt[i].n > s_reg_cnt[best].n)) best = i;
+        if (best < 0) break;
+        len += snprintf(line + len, sizeof line - (size_t)len, " %c%08x %u", (s_reg_cnt[best].key & 1) ? 'W' : 'R',
+                        (unsigned)(s_reg_cnt[best].key & ~3u), (unsigned)s_reg_cnt[best].n);
+        s_reg_cnt[best].n = 0;
+    }
+    host_log("perf:   registers (%u accesses):%s", (unsigned)total, line);
+    memset(s_reg_cnt, 0, sizeof s_reg_cnt);
+}
+static uint32_t mmio_read(uint32_t ea, int size) {
+    PROF_IN(PROF_HW);
+    if (GK_UNLIKELY(s_reg_stats)) { if (s_reg_stats < 0) { const char *e = getenv("R3V_REG_STATS"); s_reg_stats = e && atoi(e) > 0; } if (s_reg_stats) reg_count(ea, 0); }
+    uint32_t v = mmio_read_(ea, size);
+    PROF_OUT();
+    return v;
+}
 static void mmio_write_(uint32_t ea, uint32_t v, int size);
-static void mmio_write(uint32_t ea, uint32_t v, int size) { PROF_IN(PROF_HW); mmio_write_(ea, v, size); PROF_OUT(); }
+static void mmio_write(uint32_t ea, uint32_t v, int size) {
+    PROF_IN(PROF_HW);
+    if (GK_UNLIKELY(s_reg_stats)) { if (s_reg_stats < 0) { const char *e = getenv("R3V_REG_STATS"); s_reg_stats = e && atoi(e) > 0; } if (s_reg_stats) reg_count(ea, 1); }
+    mmio_write_(ea, v, size);
+    PROF_OUT();
+}
 static uint32_t mmio_read_(uint32_t ea, int size) {
     uint32_t p = ea & 0x3FFFFFFFu;
     if ((ea >> 28) == 0xE && (ea & 0x0FFFFFFF) < sizeof s_lc) {
@@ -1601,6 +1756,7 @@ extern uint32_t gc_exc_count[16];
 void gc_tick(void) {
     gx_drain_events();
     uint64_t now = host_time_us();
+    di_check();
     gc_card_flush(0);
     static uint64_t last_report;
     if (s_trace > 0 && now - last_report > 2000000) {
@@ -1731,6 +1887,7 @@ static uint32_t prof_name(int id) {
     return a;
 }
 void gc_prof_report(void) {
+    reg_report();
     if (!gc_prof_counts || s_prof_total < 200) return;
     int top[14], nt = 0;
     for (int k = 0; k < 14; k++) {

@@ -61,6 +61,22 @@ void gk_call(CPU* restrict c, uint32_t addr) {
     gk_unresolved(c, addr, "call");
 }
 
+/* Neither of a call site's last two targets matched (gekko.h): look it up and
+ * keep it as the newest. */
+uint32_t gk_icall_hits;
+void gk_call_miss(CPU* restrict c, uint32_t addr, gk_call_site *s) {
+    gk_icalls++;
+    if (gc_prof_counts) ((volatile uint32_t *)gk_mem)[-10] = (uint32_t)gc_prof_n + 3;
+    gk_func f = gk_lookup(addr);
+    if (GK_LIKELY(f != NULL)) {
+        s->k1 = s->k0; s->f1 = s->f0;
+        s->f0 = f; s->k0 = addr;
+        f(c);
+        return;
+    }
+    gk_unresolved(c, addr, "call");
+}
+
 void gk_jump(CPU* restrict c, uint32_t addr) {
     gk_func fn = gk_lookup(addr);
     if (GK_LIKELY(fn != NULL)) { fn(c); return; }

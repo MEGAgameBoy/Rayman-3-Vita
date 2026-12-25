@@ -599,7 +599,10 @@ static tev_prog *tev_program(void) {
     sbuf vs = { 0 }, fs = { 0 };
     int ntex = 0;
     gen_tev(&vs, &fs, &ntex);
-    p->prog = gl_link(vs.s, fs.s, s_gl_xf ? -1 : ntex);
+    {   extern uint32_t gx_prog_made; extern uint64_t gx_prog_us;
+        uint64_t t0 = host_time_us();
+        p->prog = gl_link(vs.s, fs.s, s_gl_xf ? -1 : ntex);     /* a new shader: compiled, or from the cache */
+        gx_prog_made++; gx_prog_us += host_time_us() - t0; }
     {   /* R3V_GL_DUMP=dir: write the generated shaders there (debugging) */
         static const char *dump = (const char *)1;
         static int nd;

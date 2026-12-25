@@ -31,6 +31,9 @@ void     host_idle_wait(void);       /* the guest is idle: sleep briefly (about 
 void     host_sleep_us(uint32_t us);
 void     host_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void     host_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+/* A warning the player has to see before the game starts (lines end with NULL):
+ * a screen on the Vita, the log elsewhere. */
+void     host_warning_screen(const char *const *lines);
 int      host_should_quit(void);
 
 void     host_poll_pad(int port, host_pad *out);
@@ -94,6 +97,9 @@ host_thread *host_helper_create_hi(void (*fn)(void *), void *arg, uint32_t stack
 /* Vita: 1 when the fourth core (core 3) can run the application's threads
  * (a kernel plugin opened it); host_helper_create(..., 3) falls back to core 2 */
 int host_core3_open(void);
+/* 0 when nothing is written to a log (Vita: R3V_LOG=0, the default): the perf
+ * reports are skipped then */
+int host_log_on(void);
 host_sema   *host_sema_create(int initial);
 /* Keeps the calling thread on CPU core n (Vita: user cores 0-2; elsewhere a
  * no-op). Guest threads run on core 0, helper threads on the others. */

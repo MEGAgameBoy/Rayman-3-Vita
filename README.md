@@ -15,6 +15,151 @@ No game code or data is included. You supply your own disc image. The recompiler
 generates C from *your* `main.dol` on your machine. That generated code is derived from
 the game: keep it, and anything built from it, to yourself.
 
+## Install on your Vita (step by step)
+
+You need your own Rayman 3 disc: nothing of the game comes with this project. Do
+the steps in order. Each one says how to check it worked.
+
+### What you need
+
+- A PS Vita or PS TV with **HENkaku** (Ensō or h-encore). If yours has none yet,
+  follow [vita.hacks.guide](https://vita.hacks.guide/) first.
+- **VitaShell**, to install the VPK and copy files (it comes with most setups).
+- **Your own Rayman 3 GameCube disc, the European (PAL) version**, game ID
+  `GRHP41`. The US (`GRHE41`) and other versions don't work. You need it as a plain
+  `.iso` file of about 1.4 GB, dumped from your disc (for example with CleanRip on a
+  Wii). A `.rvz`, `.wbfs`, `.ciso`, `.gcz` or NKit file has to be turned into a plain
+  ISO first: in Dolphin, right-click the game, *Convert File...*, format *ISO*.
+- A **Windows 10 or 11 PC** (or Linux) for step 5, with about 3 GB free.
+- About **1.5 GB free** on the Vita's `ux0:`.
+
+### Step 1: the shader compiler (libshacccg.suprx)
+
+The game draws with the Vita's GPU, and its shaders are compiled on the console
+by Sony's shader compiler, which can't be shared. Install the ShaRKBR33D app (from
+[VitaDB](https://vitadb.rinnegatamante.eu/) or its
+[GameBrew page](https://www.gamebrew.org/wiki/ShaRKBR33D_Vita)) with VitaShell, run it
+once and let it finish. It puts `libshacccg.suprx` in `ur0:data/`.
+
+*Check:* VitaShell shows `ur0:data/libshacccg.suprx`. (Other vitaGL ports need the
+same file: if one already runs on your Vita, you have it.)
+
+### Step 2: the CapUnlocker plugin (the fourth CPU core)
+
+Games normally get three of the Vita's four CPU cores. The
+[CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) plugin by GrapheneCt opens
+the fourth, and this port uses it. The easy way is the AutoPlugin 2 app, which has
+CapUnlocker in its list and does the steps below for you. By hand:
+
+1. Download `CapUnlocker.skprx` (from its
+   [GameBrew page](https://gamebrew.org/wiki/CapUnlocker_Vita)) and copy it into
+   `ur0:tai/`.
+2. Open `ur0:tai/config.txt` in VitaShell (press Triangle on it, *Open in text
+   editor*, or edit a copy on your PC) and add this line right under `*KERNEL`:
+   ```
+   ur0:tai/CapUnlocker.skprx
+   ```
+   Leave the other lines as they are.
+3. Restart the Vita (and run HENkaku again if your setup needs that).
+
+*Check:* the game doesn't show "THE CAPUNLOCKER PLUGIN IS MISSING" at start-up.
+
+### Step 3: install the VPK
+
+Download `Rayman3Vita.vpk` from the
+[latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest), copy it
+to the Vita (for example to `ux0:downloads/`) and install it with VitaShell (press
+Cross on it). A *Rayman 3 Vita* bubble appears on the home screen.
+
+### Step 4: copy your disc image
+
+1. Create the folder `ux0:data/r3vita/` (in VitaShell: open `ux0:data/`, press
+   Triangle, *New folder*).
+2. Copy your `.iso` into it. The name doesn't matter (`Rayman 3.iso` is fine): the
+   game looks at every `.iso` in that folder and takes the one that is Rayman 3 PAL.
+
+*Check:* start the game. If it can't use your file, it says why (wrong version,
+compressed file, unfinished copy) on the screen.
+
+### Step 5: make the game code file on your PC (r3v_code.bin)
+
+The VPK can translate the game by itself at every start, but then it starts slower
+and runs slower. The game code file is the game's code compiled on your PC from your
+own disc. Make it once (and again after each update of the VPK):
+
+1. Download `build_code_windows.bat` from the same release as the VPK.
+2. Drag your `.iso` onto `build_code_windows.bat`.
+   - The first time, if WSL (Windows Subsystem for Linux) isn't set up, the window
+     says what to do: open PowerShell as administrator, type `wsl --install`,
+     restart the PC, let Ubuntu finish setting up (it asks for a user name and a
+     password; remember the password), then drag the `.iso` onto the file again.
+   - The first run downloads the tools (about 300 MB; it asks for that Linux
+     password once) and takes 20-40 minutes. Later runs are quicker.
+3. When it's done, `r3v_code.bin` is next to your `.iso` on the PC. Copy it into
+   `ux0:data/r3vita/` on the Vita.
+
+On Linux: `bash build_vpk_linux.sh --code your.iso` does the same.
+
+*Check:* the game doesn't show a warning about the game code file at start-up.
+
+The file is made from your game: keep it to yourself, like the disc image.
+
+### Step 6: play
+
+Start *Rayman 3 Vita*. Your folder should now look like this:
+
+```
+ur0:data/libshacccg.suprx        step 1
+ur0:tai/CapUnlocker.skprx        step 2 (plus the line in ur0:tai/config.txt)
+ux0:data/r3vita/Rayman 3.iso     step 4 (any name ending in .iso)
+ux0:data/r3vita/r3v_code.bin     step 5
+```
+
+The game makes these itself: `config.txt` (settings, below), `MemoryCardA.raw` (your
+saves: copy it somewhere to back them up), and `shader_cache_full/`. The first time an
+effect appears it may stutter once while its shader is compiled; after that it comes
+from the cache.
+
+**Controls:** Cross = A, Square = B, Circle = X, Triangle = Y, L/R = triggers,
+Select = Z, Start = Start, left stick = stick, right stick = C-stick.
+
+**Widescreen:** turn on 16:9 in the game's own options menu; the picture follows it.
+
+### Settings (ux0:data/r3vita/config.txt)
+
+The game writes this file the first time it starts, with each setting explained. Open
+it in VitaShell's text editor, change the value after the `=` sign and start the game
+again. Delete the file to get the defaults back.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `R3V_LOG` | `0` | `1` writes `ux0:data/r3vita/log.txt` (needed for bug reports) |
+| `R3V_FPS_LIMIT` | `30` | highest frame rate: `30`, `20`, or `0` for the game's own 60 Hz timing |
+| `R3V_FRAMESKIP` | `0` | `1` to `4` draws one frame in 2 to 5; `auto` only skips when drawing is what slows the game |
+| `R3V_WIDESCREEN` | `game` | `game` follows the game's screen option, `1` always 16:9, `0` always 4:3 |
+| `R3V_COPY_EVERY` | `2` | effects made of small copies of the picture (the swamp) updated every 2nd frame; `1` = every frame (slower there) |
+| `R3V_CORE3` | `1` | use the fourth core (CapUnlocker); `0` = don't, and don't warn |
+| `R3V_GL_SCALE` | `1` | 3D resolution: `2` is twice as sharp and slower |
+| `R3V_AX` | `1` | sound on (`0` = off) |
+| `R3V_AUDIO_LATENCY` | `150` | sound buffer in ms (more = fewer crackles, more delay) |
+| `R3V_AUDIO_STRETCH` | `0` | `1` plays the sound slower at the same pitch when the game slows down |
+| `R3V_STICK_CURVE`, `R3V_STICK_DEADZONE` | `1.5`, `12` | analog stick response curve and dead zone |
+
+When a new version adds or changes settings, it saves your old file as
+`config_old.txt` and writes a new one with your values kept.
+
+### If something goes wrong
+
+| On screen, or what you see | What to do |
+|---|---|
+| **NO RAYMAN 3 DISC IMAGE FOUND** | Step 4. The screen lists the files it found and why each one can't be used: another version than PAL `GRHP41`, a compressed or NKit file (convert it to ISO in Dolphin), or a file too small (an unfinished copy). |
+| **THE SHADER COMPILER (libshacccg.suprx) IS MISSING** | Step 1. |
+| **THE CAPUNLOCKER PLUGIN IS MISSING** | Step 2: check the line is under `*KERNEL`, and restart the Vita. X starts the game anyway, slower. |
+| **WARNING: THE GAME CODE FILE IS MISSING** | Step 5. X starts the game anyway: it translates the game itself, slower. |
+| **WARNING: THE GAME CODE FILE CANNOT BE USED** | `r3v_code.bin` was made for another version of the VPK: make it again (step 5) with `build_code_windows.bat` from the same release as your VPK. |
+| The VPK won't install | Use VitaShell, and check there is space on `ux0:`. |
+| The game crashes or something looks wrong | Set `R3V_LOG=1` in `config.txt`, do it again, and attach `ux0:data/r3vita/log.txt` to an [issue](https://github.com/MEGAgameBoy/Rayman-3-Vita/issues). Never attach the disc image or `r3v_code.bin`. |
+
 ## Status (read this first)
 
 Not finished, but the game runs. With the full disc image, the recompiled game goes
@@ -36,7 +181,7 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 | GX graphics, **GPU renderer** (OpenGL ES 2: vitaGL on the Vita, EGL/SDL on desktop) | first version | TEV stages become generated shaders; textures, blending, depth, fog, EFB copies to texture and to the frame buffer. Checked on desktop (Mesa) from boot to the first level, about 4 times faster than software there. |
 | Video (FMV) | done | the game's own decoder (in `vid_dll.rel`) draws into the frame buffer; the runtime shows the frame the video hardware points at |
 | Memory card saves | done | `tests/gccard`, and the game's own CARD library: a new card image is formatted, and the game saves successfully |
-| PS Vita build (eboot + VPK) | runs on hardware | tested on a PS Vita through twelve rounds of device logs |
+| PS Vita build (eboot + VPK) | runs on hardware | tested on a PS Vita through many rounds of device logs |
 | Audio (DSP AX microcode) | done (high-level) | `runtime/src/gc/ax.c`: voices decoded, resampled and mixed; no effects |
 
 ## Requirements
@@ -59,12 +204,9 @@ code to ARM code in memory. This takes about a second at each start (`xlate/`: t
 same function discovery as the PC builder, then a PowerPC-to-ARM translator). Then the
 game runs on the same runtime as a personal build.
 
-1. Install `Rayman3Vita.vpk` from the
-   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest) with VitaShell.
-2. Put your disc image at `ux0:data/r3vita/disc.iso` (GRHP41, the 5-language PAL
-   version: the translator checks `main.dol` against `config/GRHP41.toml`).
-3. For the GPU renderer, put `libshacccg.suprx` from your own Vita in `ur0:data/` (see
-   below).
+Installing it is the guide above. The disc image can have any name ending in `.iso`
+(or `.gcm`) in `ux0:data/r3vita/`; `R3V_DISC=path` in `config.txt` picks one file. The
+translator checks `main.dol` against `config/GRHP41.toml`.
 
 ### Faster: the game code file (made on your PC)
 
@@ -73,17 +215,13 @@ by GCC from your own disc, as in a personal build, but kept outside the VPK. Wit
 file, the release VPK runs as fast as a personal build and starts sooner; without it,
 it translates the game itself as above.
 
-1. Drag your disc image onto `build_code_windows.bat` (from the release or the build
-   artifact; on Ubuntu or Debian: `bash build_vpk_linux.sh --code disc.iso`). Like the
-   VPK builder below, it runs in WSL; the first run takes 20-40 minutes.
-2. Copy `r3v_code.bin`, written next to the disc image, to `ux0:data/r3vita/`.
-3. Start the release VPK. `log.txt` says `game code: ... 8396 functions` when it uses
-   the file.
+Making it is step 5 of the guide above. With `R3V_LOG=1`, `log.txt` says
+`game code: ... 8396 functions` when the game uses the file.
 
 The file must come from the same version of the source as the VPK (both carry the
 same version string, from `runtime/include/gekko.h`). A file made for another version,
-or from another version of the game, is ignored with the reason in `log.txt`, and the
-game is translated instead. Like the disc image, the file is made from your game: keep
+or from another version of the game, is ignored with the reason on screen and in
+`log.txt`, and the game is translated instead. Like the disc image, the file is made from your game: keep
 it to yourself. `R3V_CODE_FILE=0` in `config.txt` ignores it; `R3V_CODE_FILE=path` reads
 it from somewhere else.
 
@@ -145,7 +283,7 @@ uses the project's own pictures. `--title` changes the LiveArea name ("Rayman 3 
 so it can't be shared. It also can't be built on the Vita itself: there is no C compiler
 for the console, and compiling the generated code takes about 20 minutes on a fast PC. At
 run time the VPK already reads everything else (levels, sounds, films) straight from your
-`disc.iso`. So a release is this source code, and everyone makes their own VPK once, on their own
+disc image. So a release is this source code, and everyone makes their own VPK once, on their own
 PC, from their own disc image: on Windows by dropping the image on
 `build_vpk_windows.bat`.
 
@@ -172,18 +310,20 @@ cmake -B build-vita -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchai
 ninja -C build-vita                # -> build-vita/r3vita.vpk
 ```
 
-On the Vita, install `r3vita.vpk` with VitaShell and copy your disc image to
-`ux0:data/r3vita/disc.iso`. A log is written to `ux0:data/r3vita/log.txt`.
+On the Vita, install `r3vita.vpk` with VitaShell and copy your disc image (any name
+ending in `.iso`) to `ux0:data/r3vita/`. With `R3V_LOG=1` in `config.txt`, a log is
+written to `ux0:data/r3vita/log.txt`.
 
 The GPU renderer compiles its shaders on the console with Sony's runtime shader
 compiler, `ur0:data/libshacccg.suprx`. Like other vitaGL ports, you extract it from your
-own console's firmware (for example with the ShaRKBR33D tool). Without it, r3vita falls
-back to the software renderer, which is far too slow on the Vita. Compiled shaders are
-cached in `ux0:data/r3vita/shader_cache/`, so the first appearance of an effect may stutter
-once.
+own console's firmware (for example with the ShaRKBR33D tool). Without it, r3vita says
+so at start-up and falls back to the software renderer, which is far too slow on the
+Vita. Compiled shaders are cached in `ux0:data/r3vita/shader_cache_full/`, so the first
+appearance of an effect may stutter once.
 
-Settings can go in `ux0:data/r3vita/config.txt`, one `NAME=value` per line (the same
-names as the desktop environment variables below, e.g. `R3V_GX_THREAD=0`).
+Settings go in `ux0:data/r3vita/config.txt`, one `NAME=value` per line. The file the
+game writes lists the player settings; the developer switches (the same names as the
+desktop environment variables below, e.g. `R3V_GX_THREAD=0`) can be added to it too.
 
 The self-translating VPK runs the translated code from a VM block. Measured on a Vita,
 it runs code as fast as the eboot's own text and as an ordinary executable block from

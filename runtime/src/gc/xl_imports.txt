@@ -6,6 +6,7 @@
 gk_mem
 gk_gp
 gk_call
+gk_call_miss
 gk_dcbi
 gk_dcbz
 gk_dequant

@@ -315,6 +315,29 @@ fail:
     if (f) fclose(f);
     free(sh); free(base); free(buf); free(sym); free(str); free(symaddr); free(text); free(data_raw);
     host_log("game code: %s not used: %s; translating the game instead", path, s_err);
+    {   /* the file is there but cannot be used: say so on screen, the game would
+         * otherwise only start slower and run slower without a word */
+        static char why[3][64];
+        const char *l[16]; int n = 0;
+        l[n++] = "WARNING: THE GAME CODE FILE CANNOT BE USED.";
+        l[n++] = "";
+        l[n++] = "r3v_code.bin was refused:";
+        for (int i = 0, o = 0, len = (int)strlen(s_err); i < 3 && o < len; i++) {
+            int k = len - o > 60 ? 60 : len - o;
+            if (len - o > 60) while (k > 20 && s_err[o + k] != ' ') k--;
+            snprintf(why[i], sizeof why[i], " %.*s", k, s_err + o);
+            l[n++] = why[i];
+            o += k;
+            while (s_err[o] == ' ') o++;
+        }
+        l[n++] = "";
+        l[n++] = "The game is translated instead: a longer start and a slower";
+        l[n++] = "game. Make the file again on your PC with build_code_windows.bat";
+        l[n++] = "from the same version as this VPK, then copy it into";
+        l[n++] = "ux0:data/r3vita/.";
+        l[n] = NULL;
+        host_warning_screen(l);
+    }
     return 0;
 }
 
