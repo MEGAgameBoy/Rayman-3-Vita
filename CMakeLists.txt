@@ -220,6 +220,12 @@ if(VITA)
     endif()
     message(STATUS "r3vita: LiveArea pictures from ${R3V_LIVEAREA_DIR}")
   endif()
+  # the licences of the libraries built into the VPK (licenses/README.md) and r3vita's own
+  file(GLOB R3V_LICENSE_TEXTS RELATIVE ${CMAKE_SOURCE_DIR}/licenses ${CMAKE_SOURCE_DIR}/licenses/*)
+  foreach(f ${R3V_LICENSE_TEXTS})
+    list(APPEND R3V_ART_FILES FILE ${CMAKE_SOURCE_DIR}/licenses/${f} licenses/${f})
+  endforeach()
+  list(APPEND R3V_ART_FILES FILE ${CMAKE_SOURCE_DIR}/LICENSE licenses/r3vita-MIT.txt)
   list(APPEND R3V_ART_FILES FILE ${R3V_ART_ICON} sce_sys/icon0.png
     FILE ${R3V_ART_BG} sce_sys/livearea/contents/bg.png
     FILE ${R3V_ART_START} sce_sys/livearea/contents/startup.png)

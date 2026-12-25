@@ -423,6 +423,14 @@ tests/               differential, decoder, runtime and thread tests
 
 Hardware behaviour follows public documentation (YAGCD, libogc headers) and published
 PowerPC manuals. The Vita build uses VitaSDK and vitaGL (with vitaShaRK, SceShaccCgExt,
-math-neon and taiHEN stubs), which are not included here. r3vita's own code is MIT-licensed. Rayman
-is a trademark of Ubisoft; this project is not affiliated with or endorsed by Ubisoft
-or Nintendo.
+math-neon and taiHEN stubs), which are downloaded and built by the build scripts, not
+kept in this repository. The widescreen fix follows RibShark's Rayman 3 widescreen code.
+
+r3vita's own code is MIT-licensed (`LICENSE`). The libraries built into the VPK keep
+their own licences (LGPL-3.0, GPL-3.0, MIT, BSD): their texts are in
+[`licenses/`](licenses/README.md) and inside the VPK. Because one of them is GPL-3.0,
+the VPK as a whole is distributed under the GPL-3.0, with this repository as its
+source.
+
+Rayman is a trademark of Ubisoft; this project is not affiliated with or endorsed by
+Ubisoft or Nintendo. No part of the game is included: you need your own disc.
