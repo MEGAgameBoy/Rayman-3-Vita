@@ -405,6 +405,25 @@ int gc_vi_pull(uint64_t now) {
 int gc_widescreen;
 static int s_ws_mode = -2;                  /* -1 follow the game, 0 always off, 1 always on; -2 not set up */
 static int s_ws_ok, s_ws_last = -1;
+/* R3V_PATCH=addr=value[,addr=value...] (hex, 32-bit words in guest RAM): held at
+ * each video field, for trying values in the game's data (mods, analysis). */
+static void patch_apply(void) {
+    static int n = -1; static uint32_t a[32], v[32];
+    if (n < 0) {
+        n = 0;
+        const char *e = getenv("R3V_PATCH");
+        while (e && *e && n < 32) {
+            char *end; unsigned long ad = strtoul(e, &end, 16);
+            if (*end != '=') break;
+            unsigned long va = strtoul(end + 1, &end, 16);
+            if (ad >= 0x80000000ul && ad < 0x81800000ul && !(ad & 3)) { a[n] = (uint32_t)ad; v[n] = (uint32_t)va; n++; }
+            e = *end == ',' ? end + 1 : end;
+        }
+        if (n) host_log("patch: %d words held (R3V_PATCH)", n);
+    }
+    for (int i = 0; i < n; i++) MW32(a[i], v[i]);
+}
+
 static void ws_apply(void) {
     if (s_ws_mode == -2) {
         const char *e = getenv("R3V_WIDESCREEN");
@@ -457,6 +476,7 @@ void gc_vi_tick(uint64_t now) {
     s_last_field_us = now;
     s_vi_fields++;
     ws_apply();
+    patch_apply();
     { static int tl = -1; if (tl < 0) tl = getenv("R3V_VI_LOG") != NULL; if (tl) host_log("VI field %u at %llu us", (unsigned)s_vi_fields, (unsigned long long)now); }
     gc_fifo_flush();
     if ((s_vi_fields & 15) == 0) gx_perf_report();
@@ -1601,8 +1621,13 @@ static void reg_report(void) {
     host_log("perf:   registers (%u accesses):%s", (unsigned)total, line);
     memset(s_reg_cnt, 0, sizeof s_reg_cnt);
 }
+/* the register being served, for the time profile's breakdown of
+ * [hardware registers] by register (gc_timer_cb, gc_prof_report) */
+static volatile uint32_t s_reg_cur;
+static struct { uint32_t key, n; } s_reg_samp[64];
 static uint32_t mmio_read(uint32_t ea, int size) {
     PROF_IN(PROF_HW);
+    s_reg_cur = ea & ~3u;
     if (GK_UNLIKELY(s_reg_stats)) { if (s_reg_stats < 0) { const char *e = getenv("R3V_REG_STATS"); s_reg_stats = e && atoi(e) > 0; } if (s_reg_stats) reg_count(ea, 0); }
     uint32_t v = mmio_read_(ea, size);
     PROF_OUT();
@@ -1611,6 +1636,7 @@ static uint32_t mmio_read(uint32_t ea, int size) {
 static void mmio_write_(uint32_t ea, uint32_t v, int size);
 static void mmio_write(uint32_t ea, uint32_t v, int size) {
     PROF_IN(PROF_HW);
+    s_reg_cur = (ea & ~3u) | 1u;
     if (GK_UNLIKELY(s_reg_stats)) { if (s_reg_stats < 0) { const char *e = getenv("R3V_REG_STATS"); s_reg_stats = e && atoi(e) > 0; } if (s_reg_stats) reg_count(ea, 1); }
     mmio_write_(ea, v, size);
     PROF_OUT();
@@ -1915,6 +1941,19 @@ void gc_prof_report(void) {
         for (int k = 0; k < PROF_NCAT; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%s%s %.1f%%", k ? ", " : "", cat[k], 100.0 * gc_prof_counts[gc_prof_n + k] / s_prof_total);
         host_log("%s)", line);
     }
+    if (gc_prof_counts[gc_prof_n + PROF_HW] >= 10) {   /* which registers that time went to */
+        o = snprintf(line, sizeof line, "perf:   hardware register time by register:");
+        for (int k = 0; k < 6; k++) {
+            int best = -1;
+            for (int i = 0; i < 64; i++) if (s_reg_samp[i].n && (best < 0 || s_reg_samp[i].n > s_reg_samp[best].n)) best = i;
+            if (best < 0) break;
+            o += snprintf(line + o, sizeof line - (size_t)o, " %c%08x %.1f%%", (s_reg_samp[best].key & 1) ? 'W' : 'R',
+                          (unsigned)(s_reg_samp[best].key & ~3u), 100.0 * s_reg_samp[best].n / s_prof_total);
+            s_reg_samp[best].n = 0;
+        }
+        host_log("%s", line);
+    }
+    memset((void *)s_reg_samp, 0, sizeof s_reg_samp);
     memset(gc_prof_counts, 0, sizeof *gc_prof_counts * (size_t)(gc_prof_n + PROF_NCAT));
     s_prof_total = s_prof_idle = 0;
 }
@@ -1922,7 +1961,15 @@ void gc_timer_cb(void *arg) {
     (void)arg;
     if (gc_prof_counts && gk_mem) {
         if (s_in_idle) s_prof_idle++;
-        else { uint32_t id = ((volatile uint32_t *)gk_mem)[-10]; if (id < (uint32_t)gc_prof_n + PROF_NCAT) gc_prof_counts[id]++; }
+        else {
+            uint32_t id = ((volatile uint32_t *)gk_mem)[-10];
+            if (id < (uint32_t)gc_prof_n + PROF_NCAT) gc_prof_counts[id]++;
+            if (id == (uint32_t)gc_prof_n + PROF_HW) {
+                uint32_t k = s_reg_cur, h = ((k >> 2) * 2654435761u) >> 26;
+                for (int i = 0; i < 64; i++, h = (h + 1) & 63)
+                    if (s_reg_samp[h].key == k || !s_reg_samp[h].key) { s_reg_samp[h].key = k; s_reg_samp[h].n++; break; }
+            }
+        }
         s_prof_total++;
     }
     s_hot_tick = 1; gk_irq_flag = 1;

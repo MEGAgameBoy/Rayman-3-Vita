@@ -337,6 +337,13 @@ build) carries the profile marks already (the generator writes them; set
 unless `R3V_PROFILE=0`. The log always has the game thread's CPU performance
 counters (`perf:   cpu counters`: cycles, instructions, cache and TLB misses, branch
 mispredictions, stalls; a new group of events every 5 seconds; `R3V_PMU=0` turns them off).
+With the profile on, `perf:   hardware register time by register` says which registers
+the `[hardware registers]` time went to; `R3V_REG_STATS=1` also counts every access.
+
+`R3V_PATCH=addr=value,addr=value,...` (hex, 32-bit words in the game's RAM, up to 32)
+holds those words at every video field: a way to try values in the game's data, the
+way the widescreen fix does. Desktop: `R3V_CPU_LOG=from:to` logs the CPU time per
+frame over those frames, to compare settings on the same pad script.
 
 Desktop: `R3V_GL=0` forces the software renderer. Vertices are transformed on the CPU
 (`gx_fast.inc`, shared with `R3V_WORKERS` helper threads); `R3V_GL_XF=1` does it in

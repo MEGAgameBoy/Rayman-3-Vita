@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
 
 int gc_boot(const char *disc_path);
 void gc_run(void);
@@ -22,6 +24,7 @@ static const char *s_disc;
 static int s_frames, s_max_frames = 3;
 int r3v_headless_frame(void) { return s_frames; }          /* (gx.c: R3V_RASTER_FROM) */
 static void prof_frame(int frame);
+static clockid_t s_game_clock = CLOCK_PROCESS_CPUTIME_ID;   /* all threads' CPU time (R3V_CPU_LOG) */
 static const char *s_out = ".";
 
 void host_init(int argc, char **argv) {
@@ -160,6 +163,26 @@ static void frame_done(int w, int h) {
             if (cnt > 1) snprintf(name, sizeof name, "%s.%d", path, s_frames - at); else snprintf(name, sizeof name, "%s", path);
             FILE *f = fopen(name, "wb");
             if (f) { fwrite(gk_mem, 1, 0x01800000u, f); fclose(f); host_log("RAM written to %s", name); }
+        }
+    }
+    {   /* R3V_CPU_LOG=from:to (analysis): CPU time per frame over those frames (all
+         * threads: the game, GX, vertex workers, sound), to compare settings on the
+         * same pad script */
+        static int from = -2, to; static struct timespec c0; static uint64_t w0, m0, h0;
+        extern uint32_t gk_pm_count __attribute__((weak));     /* analysis builds that count function entries */
+        extern uint32_t gk_icalls, gk_icall_hits;
+        if (from == -2) { const char *e = getenv("R3V_CPU_LOG"); from = -1; if (e && strchr(e, ':')) { from = atoi(e); to = atoi(strchr(e, ':') + 1); } }
+        if (from >= 0 && (s_frames == from || s_frames == to)) {
+            struct timespec c; clock_gettime(s_game_clock, &c);
+            uint64_t m = &gk_pm_count ? gk_pm_count : 0, h = (uint64_t)gk_icalls + gk_icall_hits;
+            if (s_frames == from) { c0 = c; w0 = now; m0 = m; h0 = h; }
+            else {
+                if (&gk_pm_count) host_log("cpu: %.0f function entries and returns, %.0f indirect calls per frame over frames %d-%d",
+                                           (double)(m - m0) / (to - from), (double)(h - h0) / (to - from), from, to);
+                host_log("cpu: %.3f ms of CPU per frame over frames %d-%d (%.1f%% of the wall time)",
+                          ((c.tv_sec - c0.tv_sec) * 1e3 + (c.tv_nsec - c0.tv_nsec) / 1e6) / (to - from), from, to,
+                          100.0 * ((c.tv_sec - c0.tv_sec) * 1e6 + (c.tv_nsec - c0.tv_nsec) / 1e3) / (double)(now - w0));
+            }
         }
     }
     if (++s_frames >= s_max_frames) { fflush(stderr); exit(0); }
