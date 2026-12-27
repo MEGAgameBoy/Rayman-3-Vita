@@ -87,18 +87,24 @@ The VPK can translate the game by itself at every start, but then it starts slow
 and runs slower. The game code file is the game's code compiled on your PC from your
 own disc. Make it once (and again after each update of the VPK):
 
-1. Download `build_code_windows.bat` from the same release as the VPK.
-2. Drag your `.iso` onto `build_code_windows.bat`.
-   - The first time, if WSL (Windows Subsystem for Linux) isn't set up, the window
-     says what to do: open PowerShell as administrator, type `wsl --install`,
-     restart the PC, let Ubuntu finish setting up (it asks for a user name and a
-     password; remember the password), then drag the `.iso` onto the file again.
-   - The first run downloads the tools (about 300 MB; it asks for that Linux
-     password once) and takes 20-40 minutes. Later runs are quicker.
-3. When it's done, `r3v_code.bin` is next to your `.iso` on the PC. Copy it into
+1. Install **Python 3.11 or newer** (once). On Windows, get it from
+   [python.org](https://www.python.org/downloads/), and on the installer's first page
+   tick **Add python.exe to PATH** before clicking *Install Now*. On Linux it's
+   usually there already (`python3 --version`).
+2. Download `Rayman3Vita-code-builder.zip` from the same release as the VPK and unzip
+   it anywhere.
+3. Drag your `.iso` onto `build_code_windows.bat` in the unzipped folder. On Linux, in
+   that folder: `python3 build_code.py your.iso`.
+   - The first time, it downloads an ARM compiler (the Arm GNU Toolchain, a few
+     hundred MB) into `%LOCALAPPDATA%\Rayman3Vita` (`~/.cache/rayman3vita` on Linux)
+     and keeps it for the next time. Nothing else is installed. If you already have
+     VitaSDK or `arm-none-eabi-gcc`, it uses that instead.
+   - It takes about 5-15 minutes, depending on the PC.
+4. When it's done, `r3v_code.bin` is next to your `.iso` on the PC. Copy it into
    `ux0:data/r3vita/` on the Vita.
 
-On Linux: `bash build_vpk_linux.sh --code your.iso` does the same.
+No WSL or Linux install is needed any more. (`bash build_vpk_linux.sh --code your.iso`
+still works on Linux too.)
 
 *Check:* the game doesn't show a warning about the game code file at start-up.
 
@@ -156,7 +162,7 @@ When a new version adds or changes settings, it saves your old file as
 | **THE SHADER COMPILER (libshacccg.suprx) IS MISSING** | Step 1. |
 | **THE CAPUNLOCKER PLUGIN IS MISSING** | Step 2: check the line is under `*KERNEL`, and restart the Vita. X starts the game anyway, slower. |
 | **WARNING: THE GAME CODE FILE IS MISSING** | Step 5. X starts the game anyway: it translates the game itself, slower. |
-| **WARNING: THE GAME CODE FILE CANNOT BE USED** | `r3v_code.bin` was made for another version of the VPK: make it again (step 5) with `build_code_windows.bat` from the same release as your VPK. |
+| **WARNING: THE GAME CODE FILE CANNOT BE USED** | `r3v_code.bin` was made for another version of the VPK: make it again (step 5) with the code builder from the same release as your VPK. |
 | The VPK won't install | Use VitaShell, and check there is space on `ux0:`. |
 | The game crashes or something looks wrong | Set `R3V_LOG=1` in `config.txt`, do it again, and attach `ux0:data/r3vita/log.txt` to an [issue](https://github.com/MEGAgameBoy/Rayman-3-Vita/issues). Never attach the disc image or `r3v_code.bin`. |
 
