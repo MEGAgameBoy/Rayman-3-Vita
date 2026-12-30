@@ -40,6 +40,17 @@ enum { R_ARM_NONE = 0, R_ARM_ABS32 = 2, R_ARM_REL32 = 3, R_ARM_CALL = 28, R_ARM_
 
 static char s_err[160];
 
+/* Hooks newer than the code file: the file's calls to such a function go to the
+ * host version, which gets the file's own function as the original. So a file made
+ * with an older builder has them too. */
+#define LATE_MAX 4
+void *xl_orig_hook(int k, uint32_t *addr);
+typedef void (*late_fn)(CPU *restrict, gk_func);
+static struct { late_fn fn; gk_func orig; } s_late[LATE_MAX];
+#define LATE(n) static void late##n(CPU *restrict c) { s_late[n].fn(c, s_late[n].orig); }
+LATE(0) LATE(1) LATE(2) LATE(3)
+static const gk_func k_late[LATE_MAX] = { late0, late1, late2, late3 };
+
 /* the file's functions by host address, for the log's loop samples */
 static struct fmap { uint32_t host, guest; } *s_fmap;
 static int s_nfmap;
@@ -142,7 +153,7 @@ static int load(const char *path) {
     for (uint32_t k = 1; k < nsym; k++) if (sym[k].shndx == SHN_UNDEF && sym[k].name) nimp++;
     tsize = (tsize + 7) & ~7u;
     uint32_t veneers = tsize;
-    tsize += 8 * nimp;
+    tsize += 8 * (nimp + LATE_MAX);
 
     uint8_t *code = (uint8_t *)host_exec_alloc(tsize);
     if (!code) FAIL("%u KB of executable memory not available", (unsigned)(tsize >> 10));
@@ -179,6 +190,32 @@ static int load(const char *path) {
         else if (s->shndx == SHN_COMMON) { free(vaddr); FAIL("common symbol %s (build with -fno-common)", str + s->name); }
         else if (s->shndx < eh.shnum) symaddr[k] = base[s->shndx] + s->value;
     }
+
+    int nlate = 0;
+    uint32_t la;
+    void *lf;
+    for (int k = 0; nlate < LATE_MAX && (lf = xl_orig_hook(k, &la)) != NULL; k++) {
+        if (!la) continue;
+        char want[16];
+        uint32_t at = 0;
+        snprintf(want, sizeof want, "f_%08X", (unsigned)la);
+        for (uint32_t j = 1; j < nsym; j++) {
+            const char *n = str + sym[j].name;
+            if (strncmp(n, want, 10)) continue;
+            if (!strcmp(n + 10, "_orig")) { at = 0; break; }                      /* the file has this hook */
+            if (!n[10] && sym[j].shndx != SHN_UNDEF && sym[j].shndx < eh.shnum && (sym[j].info >> 4) == 1) at = j;
+        }
+        if (!at) continue;
+        s_late[nlate].fn = (late_fn)lf;
+        s_late[nlate].orig = (gk_func)(uintptr_t)(symaddr[at] | 1);
+        symaddr[at] = (uint32_t)(uintptr_t)k_late[nlate];
+        uint16_t *v = (uint16_t *)(text + veneers + 8 * vn);
+        v[0] = 0xF8DF; v[1] = 0xF000;
+        memcpy(v + 2, &symaddr[at], 4);
+        vaddr[at] = (uint32_t)(uintptr_t)code + veneers + 8 * vn + 1;
+        vn++; nlate++;
+    }
+    if (nlate) host_log("game code: %d function%s replaced that the file was made without (an older builder)", nlate, nlate == 1 ? "" : "s");
 
     /* relocations */
     uint32_t nrel = 0;

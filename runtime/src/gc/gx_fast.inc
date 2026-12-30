@@ -266,7 +266,6 @@ static void vfast_run(const uint8_t *data, int i0, int i1, uint8_t *out) {
                         float l0 = X.lpos[L][0] - vx, l1 = X.lpos[L][1] - vy, l2 = X.lpos[L][2] - vz;
                         float ll2 = l0 * l0 + l1 * l1 + l2 * l2;
                         d = ll2 > 0 ? (l0 * n0 + l1 * n1 + l2 * n2) / sqrtf(ll2) : 0;
-                        if (c->df == 1) d = fabsf(d);
                         if (d < 0) d = 0;
                     }
                     for (int k = k0; k < k1; k++) lit[k] += X.lcol[L][k] * d;
@@ -928,6 +927,11 @@ static int vfast_draw(int prim, int vat, const uint8_t *data, int count) {
     int ntex = gl_batch_for(count, ntri);
     uint64_t t0 = host_time_us();
     xf_prepare();
+    if (X.odd) {
+        static int said;
+        if (!said++) host_log("GL: attenuated or signed lights: the general vertex path does them");
+        return 0;
+    }
     vplan_make(vat, ntex);
     if (s_vp.vsize != vertex_size(vat)) {
         static int warned;

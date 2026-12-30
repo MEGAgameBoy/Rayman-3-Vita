@@ -52,8 +52,10 @@ savepoints = [0x800C0900]
 rel_sha1 = "f57fb42353088c91d60650488f7289c65af06e67"
 rel_base = 0x817EF300
 # The decoder's motion compensation (one call per 4x4 block) and the loop that
-# calls it for every block of a picture: host versions too.
-hooks = { "0x817F0818" = "hle_vid_yuv2rgba@orig", "0x801EF300" = "hle_vid_mc_copy@abi", "0x801EF39C" = "hle_vid_mc_h@abi", "0x801EF538" = "hle_vid_mc_v@abi", "0x801EF6E4" = "hle_vid_mc_hv@abi", "0x801EF214" = "hle_vid_mc_blocks@abi" }
+# calls it for every block of a picture: host versions too. Then the decoder itself:
+# predicted pictures, and each plane of a picture coded on its own (these use the
+# ones before only when they can't read a picture).
+hooks = { "0x801F13E4" = "hle_vid_pb_pic@orig", "0x801EF098" = "hle_vid_i_plane@orig", "0x817F0818" = "hle_vid_yuv2rgba@orig", "0x801EF300" = "hle_vid_mc_copy@abi", "0x801EF39C" = "hle_vid_mc_h@abi", "0x801EF538" = "hle_vid_mc_v@abi", "0x801EF6E4" = "hle_vid_mc_hv@abi", "0x801EF214" = "hle_vid_mc_blocks@abi" }
 # Functions that only touch main RAM: their loads and stores skip the
 # hardware-register test (a mask instead of a compare, a branch and an
 # out-of-line call). Made by tools/unchecked_scan.py from a census run through

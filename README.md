@@ -187,7 +187,7 @@ heavy scenes still run below 30 fps (docs/BRINGUP.md has the measurements).
 | Guest threads (`OSSaveContext`/`OSLoadContext`), preemption, thread re-creation | done | `tests/gcthreads`, plus the game's video player re-creating its threads |
 | GX graphics, software renderer | done (reference) | `gcdemo`; the game up to the first level |
 | GX graphics, **GPU renderer** (OpenGL ES 2: vitaGL on the Vita, EGL/SDL on desktop) | first version | TEV stages become generated shaders; textures, blending, depth, fog, EFB copies to texture and to the frame buffer. Checked on desktop (Mesa) from boot to the first level, about 4 times faster than software there. |
-| Video (FMV) | done | the game's own decoder (in `vid_dll.rel`) draws into the frame buffer; the runtime shows the frame the video hardware points at |
+| Video (FMV) | done | the pictures are decoded by the runtime (`hle_vid.c`), for the game's own player (`vid_dll.rel`); the runtime shows the frame the video hardware points at |
 | Memory card saves | done | `tests/gccard`, and the game's own CARD library: a new card image is formatted, and the game saves successfully |
 | PS Vita build (eboot + VPK) | runs on hardware | tested on a PS Vita through many rounds of device logs |
 | Audio (DSP AX microcode) | done (high-level) | `runtime/src/gc/ax.c`: voices decoded, resampled and mixed; no effects |

@@ -185,13 +185,31 @@ typedef struct {
     uint32_t key[TEV_KEY_WORDS];
     uint32_t hash;
     GLuint prog;
-    GLint u_reg, u_k, u_aref, u_fog, u_fogcol;
+    GLint u_reg, u_k, u_aref, u_fog, u_fogcol, u_dsta;
     GLint u_m, u_n, u_lc, u_lp, u_mat, u_amb, u_proj, u_vp;   /* GPU transform */
     uint32_t xf_gen;                                         /* XF state last uploaded */
     int used;
 } tev_prog;
 #define TEV_PROGS 512
 static tev_prog s_progs[TEV_PROGS];
+
+static int efb_has_alpha(void) { return (s_bp[0x43] & 7) == 1; }   /* RGBA6_Z24 */
+
+/* The EFB's alpha as a shadow counter. The game draws characters' shadows with it:
+ * every frame starts with alpha 127 everywhere (a quad over the whole screen that
+ * writes a constant alpha, GXSetDstAlpha); the characters write a constant 0, so they
+ * don't shade themselves; the front faces of the shadow volumes add 4 and the back
+ * faces subtract 4; a quad with the logic operation AND and alpha 128 leaves 128
+ * where a surface is inside a volume and 0 elsewhere; and a last one darkens the
+ * picture by that alpha. (Without the constant and the AND, the last quad halved
+ * the brightness of everything, and no shadow showed.) The hardware's alpha has 6
+ * bits: 127 is 31 steps, and one front face makes it 32. */
+static int dst_alpha_const(void) {                       /* the constant that replaces the alpha written, or -1 */
+    return efb_has_alpha() && ((s_bp[0x41] >> 4) & 1) && ((s_bp[0x42] >> 8) & 1) ? (int)(s_bp[0x42] & 0xFC) : -1;
+}
+static int alpha_and_op(void) {                          /* an AND of the EFB's alpha only */
+    return (s_bp[0x41] & 0xF01Bu) == 0x1012u && efb_has_alpha() && dst_alpha_const() < 0;
+}
 
 /* everything the generated shader depends on (not the colour values) */
 static int tev_key(uint32_t *k) {
@@ -209,7 +227,7 @@ static int tev_key(uint32_t *k) {
     for (int i = 0; i < 8; i++) sw |= (s_bp[0xF6 + i] & 15) << (4 * i);
     k[n++] = sw;
     k[n++] = (s_bp[0xF3] >> 16) & 0xFF;                  /* alpha compare functions + logic */
-    k[n++] = (s_bp[0xF1] >> 20) & 15;                    /* fog: projection + function */
+    k[n++] = ((s_bp[0xF1] >> 20) & 15) | (dst_alpha_const() >= 0 || alpha_and_op() ? 16u : 0);   /* fog: projection + function; constant alpha */
     k[n++] = (uint32_t)s_gl_xf;
     k[n++] = (uint32_t)s_gl_view;
     k[n++] = (uint32_t)s_xf_stage | (uint32_t)s_xf_fix << 8;
@@ -468,6 +486,7 @@ static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
     }
     for (int m = 0; m < 8; m++) if (maps & (1 << m)) sb_add(fs, "uniform sampler2D u_s%d;\n", m);
     sb_add(fs, "uniform vec4 u_reg[4];\nuniform vec4 u_k[4];\nuniform vec2 u_aref;\nuniform vec4 u_fog;\nuniform vec3 u_fogcol;\n");
+    if (dst_alpha_const() >= 0 || alpha_and_op()) sb_add(fs, "uniform float u_dsta;\n");
     sb_add(fs, "void main() {\n  vec4 rP = u_reg[0], r0 = u_reg[1], r1 = u_reg[2], r2 = u_reg[3];\n"
                "  vec4 t = vec4(1.0), ras = vec4(0.0);\n  vec3 ca, cb, cc, cd, cr;\n  float aa, ab, ac, ad, ar;\n");
     for (int s = 0; s < nst; s++) {
@@ -574,6 +593,7 @@ static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
         else if (fsel == 7) sb_add(fs, "  fog = exp2(-8.0 * (1.0 - fog) * (1.0 - fog));\n");
         sb_add(fs, "  outc.rgb = mix(outc.rgb, u_fogcol, fog);\n");
     }
+    if (dst_alpha_const() >= 0 || alpha_and_op()) sb_add(fs, "  outc.a = u_dsta;\n");
     sb_add(fs, "  gl_FragColor = outc;\n}\n");
 }
 
@@ -630,6 +650,7 @@ static tev_prog *tev_program(void) {
     p->u_reg = glGetUniformLocation(p->prog, "u_reg");
     p->u_k = glGetUniformLocation(p->prog, "u_k");
     p->u_aref = glGetUniformLocation(p->prog, "u_aref");
+    p->u_dsta = glGetUniformLocation(p->prog, "u_dsta");
     p->u_fog = glGetUniformLocation(p->prog, "u_fog");
     p->u_fogcol = glGetUniformLocation(p->prog, "u_fogcol");
     p->u_m = glGetUniformLocation(p->prog, "u_m");
@@ -928,8 +949,6 @@ int gx_gl_init(void) {
 static uint16_t *s_gli; static int s_gli_n;
 
 
-static int efb_has_alpha(void) { return (s_bp[0x43] & 7) == 1; }   /* RGBA6_Z24 */
-
 /* Shadow of the GL state the batches set, so unchanged state is not sent
  * again: each GL call costs CPU time in vitaGL. Code that changes GL state
  * outside gl_state / gl_begin_batch (quads, copies, presentation, probes)
@@ -995,6 +1014,33 @@ static int ztex_const_depth(float *d) {
     return 1;
 }
 
+static void gls_blend(int on, GLenum eq, GLenum bs, GLenum bd) {
+    gls_cap(GL_BLEND, on, &G.blend);
+    if (!on) return;
+    if (G.beq != (int)eq) { glBlendEquation(eq); G.beq = (int)eq; }
+    if (G.bs != (int)bs || G.bd != (int)bd) { glBlendFunc(bs, bd); G.bs = (int)bs; G.bd = (int)bd; }
+}
+
+/* the current batch, for the shadow counter (above) */
+static GLint s_u_dsta = -1;
+static struct { int and_op, writes, constant, by_alpha, boxed; } s_ab;     /* boxed: only the AND was made since the last write */
+static int s_alpha_hi = 1, s_alpha_zero;                 /* some alpha may be over 127; all of it is 0 */
+static float s_alpha_box[4] = { -1, -1, 1, 1 };          /* where (x0, y0, x1, y1 on the screen, -1 to 1): after the AND, 0 outside */
+/* limit the current batch to that box */
+static void gl_alpha_scissor(void) {
+    if (G.sc[2] < 0) return;                             /* (the scissor set now isn't known) */
+    int b[4], c[4];
+    for (int k = 0; k < 4; k++) {
+        float v = (s_alpha_box[k] + 1.f) * 0.5f * (float)(k & 1 ? s_glh : s_glw);
+        b[k] = (int)v + (k < 2 ? -1 : 2);
+    }
+    for (int k = 0; k < 2; k++) {
+        int lo = b[k] > G.sc[k] ? b[k] : G.sc[k], hi = G.sc[k] + G.sc[k + 2] < b[k + 2] ? G.sc[k] + G.sc[k + 2] : b[k + 2];
+        c[k] = lo; c[k + 2] = hi > lo ? hi - lo : 0;
+    }
+    if (memcmp(c, G.sc, sizeof c)) { glScissor(c[0], c[1], c[2], c[3]); memcpy(G.sc, c, sizeof c); }
+}
+
 static void gl_state(void) {
     gls_check();
     {   float zd = 0;
@@ -1013,11 +1059,21 @@ static void gl_state(void) {
     }
     int alpha = efb_has_alpha();
     int cupd = (int)((cm >> 3) & 1), aupd = (int)((cm >> 4) & 1) && alpha;
+    int dsta = dst_alpha_const();
     int blend = cm & 1, logic = (int)((cm >> 1) & 1), sub = (int)((cm >> 11) & 1);
     int dstf = (int)((cm >> 5) & 7), srcf = (int)((cm >> 8) & 7), lop = (int)((cm >> 12) & 15);
     static const GLenum sf[8] = { GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
     static const GLenum df[8] = { GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
     int on = 1; GLenum eq = GL_FUNC_ADD, bs = GL_ONE, bd = GL_ZERO;
+    s_ab.and_op = alpha_and_op();
+    if (dsta >= 0 && !cupd) blend = logic = 0;            /* only the constant is written */
+    else if (dsta >= 0 && blend) {                        /* (the shader's one alpha can't be both the constant and a factor) */
+        static int warned;
+        if (!warned++) host_log("GL: blending with a constant alpha: the alpha is not written");
+        aupd = 0; dsta = -1;
+    }
+    s_ab.writes = aupd; s_ab.constant = dsta;
+    s_ab.by_alpha = blend && !sub && !aupd && srcf == 6 && dstf == 7;
     if (blend && sub) { eq = GL_FUNC_REVERSE_SUBTRACT; bs = GL_ONE; bd = GL_ONE; }
     else if (blend) {
         bs = sf[srcf]; bd = df[dstf];
@@ -1033,11 +1089,7 @@ static void gl_state(void) {
         default: bs = GL_ONE; bd = GL_ZERO; break;
         }
     } else on = 0;
-    gls_cap(GL_BLEND, on, &G.blend);
-    if (on) {
-        if (G.beq != (int)eq) { glBlendEquation(eq); G.beq = (int)eq; }
-        if (G.bs != (int)bs || G.bd != (int)bd) { glBlendFunc(bs, bd); G.bs = (int)bs; G.bd = (int)bd; }
-    }
+    gls_blend(on, eq, bs, bd);
     int cmask = cupd | (aupd << 1);
     if (G.cmask != cmask) {
         GLboolean cw = cupd ? GL_TRUE : GL_FALSE;
@@ -1234,6 +1286,24 @@ static void gl_raw_attribs(int fl, GLsizei st) {
     }
 }
 
+/* AND of the alpha with 128, for which OpenGL ES has nothing: subtract the 31 steps
+ * that don't reach it, double what is left until even one step is 255, and halve
+ * that. Cheap when no shadow was drawn: nothing is over 127 then. */
+static void gl_alpha_and(int src, GLsizei n, const void *ind) {   /* src: the quad's alpha */
+    #define PASS(on, eq, bs, bd, a) do { gls_blend(on, eq, bs, bd); glUniform1f(s_u_dsta, (a) / 255.f); \
+        glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_SHORT, ind); gx_draw_calls++; } while (0)
+    static int warned;
+    if (src != 128) { if (!warned++) host_log("GL: alpha AND %d is not supported", src); return; }
+    if (!s_alpha_hi) { PASS(0, GL_FUNC_ADD, GL_ONE, GL_ZERO, 0); s_alpha_zero = 1; }
+    else {
+        PASS(1, GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, 124);        /* everywhere; the rest only around the shadows */
+        gl_alpha_scissor();
+        for (int i = 0; i < 6; i++) PASS(1, GL_FUNC_ADD, GL_DST_ALPHA, GL_ONE, 255);
+        PASS(1, GL_FUNC_ADD, GL_ZERO, GL_SRC_ALPHA, 128);
+        s_alpha_zero = 0; s_ab.boxed = 1;
+    }
+    #undef PASS
+}
 static void gl_flush_raw(void) {
     uint64_t t0 = host_time_us();
     host_gl_acquire();
@@ -1252,7 +1322,9 @@ static void gl_flush_raw(void) {
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)s_xi_n * 2, s_xi, GL_STREAM_DRAW);
     } else glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     gl_raw_attribs(s_xf_fattr, st);
-    glDrawElements(GL_TRIANGLES, s_xi_n, GL_UNSIGNED_SHORT, s_xf_cidx ? (const void *)s_xi : (const void *)0);
+    if (s_ab.writes && s_ab.constant != 0) { s_alpha_hi = 1; s_alpha_zero = 0; s_ab.boxed = 0; s_alpha_box[0] = s_alpha_box[1] = -1; s_alpha_box[2] = s_alpha_box[3] = 1; }   /* (no screen positions here to see what is covered) */
+    if (s_ab.and_op) gl_alpha_and(128, s_xi_n, s_xf_cidx ? (const void *)s_xi : (const void *)0);
+    else glDrawElements(GL_TRIANGLES, s_xi_n, GL_UNSIGNED_SHORT, s_xf_cidx ? (const void *)s_xi : (const void *)0);
     gx_draw_calls++;
     s_attr_base = NULL;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -1269,6 +1341,32 @@ static void gl_flush(void) {
     gl_flush_body();
     gx_phase = ph;
 }
+/* a batch wrote alpha: what is known about it now */
+static void gl_alpha_written(int st) {
+    int c = s_ab.constant, high = c < 0 || c > 127;
+    if (c) s_alpha_zero = 0;
+    if (!high && s_glv_n != 4) return;
+    float b[4] = { 1, 1, -1, -1 };                       /* the part of the screen it covers */
+    for (int i = 0; i < s_glv_n; i++) {
+        float q[4]; memcpy(q, s_glv + (size_t)i * (size_t)st, 16);
+        if (q[3] <= 1e-3f) { b[0] = b[1] = -1; b[2] = b[3] = 1; break; }     /* reaches behind the camera */
+        float w = 1.f / q[3], x = q[0] * w, y = q[1] * w;
+        if (x < b[0]) b[0] = x;
+        if (y < b[1]) b[1] = y;
+        if (x > b[2]) b[2] = x;
+        if (y > b[3]) b[3] = y;
+    }
+    for (int k = 0; k < 4; k++) b[k] = b[k] < -1 ? -1 : b[k] > 1 ? 1 : b[k];
+    if (high) {
+        for (int k = 0; k < 2; k++) {
+            if (!s_alpha_hi || b[k] < s_alpha_box[k]) s_alpha_box[k] = b[k];
+            if (!s_alpha_hi || b[k + 2] > s_alpha_box[k + 2]) s_alpha_box[k + 2] = b[k + 2];
+        }
+        s_alpha_hi = 1;
+    } else if (b[0] <= -0.99f && b[1] <= -0.99f && b[2] >= 0.99f && b[3] >= 0.99f) { s_alpha_hi = 0; s_alpha_zero = c == 0; }   /* the whole screen */
+    s_ab.boxed = 0;
+}
+
 static void gl_flush_body(void) {
     if (s_xv_n > 0 && s_xi_n > 0) gl_flush_raw();
     s_xv_n = 0; s_xi_n = 0;
@@ -1313,7 +1411,12 @@ static void gl_flush_body(void) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)s_gli_n * 2, s_gli, GL_STREAM_DRAW);
     }
-    glDrawElements(GL_TRIANGLES, s_gli_n, GL_UNSIGNED_SHORT, (void *)0);
+    if (s_ab.and_op) gl_alpha_and(s_glv[19], s_gli_n, (void *)0);
+    else if (!(s_ab.by_alpha && s_alpha_zero)) {         /* (blending by an alpha of 0 changes nothing) */
+        if (s_ab.by_alpha && s_ab.boxed) gl_alpha_scissor();
+        glDrawElements(GL_TRIANGLES, s_gli_n, GL_UNSIGNED_SHORT, (void *)0);
+    }
+    if (s_ab.writes && !s_ab.and_op) gl_alpha_written(st);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 #ifdef __vita__
     if (ring) {                                         /* the data stays where it is: move the heads past it */
@@ -1424,6 +1527,8 @@ static void gl_tev_uniforms(tev_prog *p) {
     if (p->u_reg != -1) glUniform4fv(p->u_reg, 4, reg);
     if (p->u_k != -1) glUniform4fv(p->u_k, 4, k);
     if (p->u_aref != -1) glUniform2f(p->u_aref, (float)(s_bp[0xF3] & 255), (float)((s_bp[0xF3] >> 8) & 255));
+    s_u_dsta = p->u_dsta;
+    if (p->u_dsta != -1) glUniform1f(p->u_dsta, dst_alpha_const() / 255.f);
     if (p->u_fog != -1) {
         uint32_t ab = ((s_bp[0xEE] >> 19) & 1) << 31 | ((s_bp[0xEE] >> 11) & 0xFF) << 23 | (s_bp[0xEE] & 0x7FF) << 12;
         uint32_t cb = ((s_bp[0xF1] >> 19) & 1) << 31 | ((s_bp[0xF1] >> 11) & 0xFF) << 23 | (s_bp[0xF1] & 0x7FF) << 12;
@@ -1930,6 +2035,12 @@ static void gl_clear_rect(int x0, int y0, int w, int h) {
     }
     if (zupd) { glDepthMask(GL_TRUE); bits |= GL_DEPTH_BUFFER_BIT; }
     if (bits) glClear(bits);
+    if (aupd) {
+        int v = (int)((ar >> 8) & 255);
+        if (v) s_alpha_zero = 0;
+        if (v > 127) { s_alpha_hi = 1; s_alpha_box[0] = s_alpha_box[1] = -1; s_alpha_box[2] = s_alpha_box[3] = 1; }
+        s_ab.boxed = 0;
+    }
 }
 
 /* Framebuffers for EFB copies, one per target size. With a single framebuffer

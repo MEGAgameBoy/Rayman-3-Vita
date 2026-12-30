@@ -39,11 +39,13 @@ hle_OSLoadContext
 hle_OSUnlink
 hle_fill_mem
 hle_memmove
+hle_vid_i_plane
 hle_vid_mc_blocks
 hle_vid_mc_copy
 hle_vid_mc_h
 hle_vid_mc_hv
 hle_vid_mc_v
+hle_vid_pb_pic
 hle_vid_yuv2rgba
 # the C library and the compiler's helpers
 setjmp

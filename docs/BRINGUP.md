@@ -1653,3 +1653,46 @@ first Python builder expected one and could not have worked on Windows. The work
 systems make the same file, byte for byte.
 
 `build_code_windows.bat` is gone.
+
+## Shadows, brightness and the film decoder
+
+**Everything was too dark, and characters had no shadow** (issues 2 and 3; one bug).
+The game counts shadows in the EFB's alpha (`dst_alpha_const` in `gx_gl.inc` has the
+details): alpha starts at 127, the front faces of the shadow volumes add 4, the back
+faces subtract 4, a full-screen quad does `alpha = alpha AND 128`, and another darkens
+the picture by that alpha. Two features were missing. The constant alpha
+(`GXSetDstAlpha`, BP 0x42) was ignored, and the AND was drawn as a plain write, so alpha
+was 128 everywhere: every pixel lost half its brightness, in and out of the shadows alike.
+Both renderers now do both. OpenGL ES has no logic operations, so the GL renderer makes
+the AND from blending: subtract 124, double six times, halve. Only the first pass covers
+the screen, the others the box around the shadows; without shadows it is one cheap
+pass, and the darkening is skipped.
+
+Found by running the same places in Dolphin with a log of every draw added to it: the
+registers and vertex data were the same as ours, so the difference had to be in
+what the renderer did with them. `tests/gxshadow` draws the whole sequence with
+made-up data and checks both renderers. `R3V_GXREPLAY_N=n` replays a frame dump n times,
+because a frame depends on the alpha the one before left.
+
+`R3V_DRAW_LOG=frame:file` also writes the lighting, blending, TEV and fog registers of
+each draw, and `R3V_COLOR_LOG=1` the average colours. Light attenuation and signed diffuse
+light are implemented too; the scenes looked at only use factors that make them 1.
+
+**Films.** The decoder of the HVQM4 films ran as recompiled code: 80-95 ms a picture
+on the Vita, where a film needs 67 (15 pictures a second). `hle_vid.c` now has the
+picture decoder itself: `hle_vid_pb_pic` (0x801F13E4, predicted pictures) and
+`hle_vid_i_plane` (0x801EF098, a plane of a picture coded on its own). The Huffman trees
+become lookup tables, blocks are done with NEON, and the three planes of a predicted
+picture are decoded at the same time, the two colour planes on the helper threads. A
+picture can refer to itself, and then the colour blocks' patterns come from brightness that is
+half made: the brightness side keeps a copy of those samples at the right moment.
+- Checked with `R3V_VIDCHECK=1` (both decoders on the same input): pixels, block table and
+  stream positions are the same for the whole intro film, on the desktop and with the NEON
+  code under qemu; 593 film frames hash the same as with the old build.
+- ARM instructions per predicted picture, counted under qemu: 10.2 million before, now 2.8
+  million on the game thread and 1.0 million on the helpers.
+- The film line of the perf report has the decoding time per picture.
+
+**Older code files get new hooks.** A code file made before one of these hooks existed
+calls the recompiled function. `xl_module.c` now points those calls at the host version
+(functions hooked with their original at hand), so `r3v_code.bin` need not be made again.

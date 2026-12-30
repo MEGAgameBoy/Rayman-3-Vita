@@ -486,17 +486,19 @@ static struct {
     float p[6];                          /* projection */
     int nch;                             /* colour channels written (others 0) */
     struct {
-        uint8_t lit, matv, ambv, df, nl; /* lighting on, material / ambient from vertex, diffuse fn, lights */
+        uint8_t lit, matv, ambv, df, af, nl; /* lighting on, material / ambient from vertex, diffuse fn, attenuation fn (0: none), lights */
         uint8_t light[8];
         float mat[4], amb[4];
     } cc[2][2];                          /* [channel][0 rgb, 1 alpha] */
     float lcol[8][4], lpos[8][3];
+    int odd;                             /* attenuated lights or signed diffuse: only xf_vertex does them */
     int ntg;
     struct { uint8_t proj, src, type; } tg[8];
 } X;
 
 static void xf_prepare(void) {
     int need = 0;
+    X.odd = 0;
     X.persp = s_xf[0x1026] == 0;
     for (int i = 0; i < 6; i++) X.p[i] = xf_f(0x1020 + (uint32_t)i);
     int ncol = (int)(s_xf[0x1009] & 3);
@@ -508,7 +510,7 @@ static void xf_prepare(void) {
             uint32_t ctl = comp ? s_xf[0x1010 + ch] : s_xf[0x100E + ch];
             __typeof__(X.cc[0][0]) *c = &X.cc[ch][comp];
             c->lit = (ctl & 2) != 0; c->matv = (ctl & 1) != 0; c->ambv = (ctl & 0x40) != 0;
-            c->df = (uint8_t)((ctl >> 7) & 3);
+            c->df = (uint8_t)((ctl >> 7) & 3); c->af = 0;
             for (int k = 0; k < 4; k++) {
                 c->mat[k] = (float)((matreg >> (24 - 8 * k)) & 255) * (1.f / 255.f);
                 c->amb[k] = (float)((ambreg >> (24 - 8 * k)) & 255) * (1.f / 255.f);
@@ -517,7 +519,14 @@ static void xf_prepare(void) {
             if (c->lit) {
                 need = 1;
                 uint32_t mask = ((ctl >> 2) & 15) | (((ctl >> 11) & 15) << 4);
-                for (int L = 0; L < 8; L++) if (mask & (1u << L)) { c->light[c->nl++] = (uint8_t)L; lused |= 1u << L; }
+                for (int L = 0; L < 8; L++) if (mask & (1u << L)) {
+                    c->light[c->nl++] = (uint8_t)L; lused |= 1u << L;
+                    /* spotlight or specular attenuation; the game sets it on every light, nearly always with factors that make it 1 */
+                    uint32_t at = 0x604 + (uint32_t)L * 16;
+                    static const uint32_t one[6] = { 0x3F800000u, 0, 0, 0x3F800000u, 0, 0 };
+                    if ((ctl >> 9) & 1) for (int k = 0; k < 6; k++) if ((k % 3 ? s_xf[at + (uint32_t)k] & 0x7FFFFFFFu : s_xf[at + (uint32_t)k]) != one[k]) c->af = (uint8_t)((ctl >> 9) & 3);
+                }
+                if (c->af || (c->df == 1 && c->nl)) X.odd = 1;
             }
         }
     }
@@ -534,6 +543,36 @@ static void xf_prepare(void) {
         if (X.tg[t].src == 1 || X.tg[t].type == 1) need = 1;
     }
     s_xf_need_normal = need;
+}
+
+/* how much of light L reaches a point v with normal n: the diffuse term times the
+ * attenuation, as the hardware computes them */
+static float xf_light(int L, int df, int af, const float v[3], const float n[3]) {
+    float l[3] = { X.lpos[L][0] - v[0], X.lpos[L][1] - v[1], X.lpos[L][2] - v[2] };
+    float d2 = l[0] * l[0] + l[1] * l[1] + l[2] * l[2], dist = sqrtf(d2), at = 1.f;
+    uint32_t b = 0x600 + (uint32_t)L * 16;
+    #define DOT3(p, q) ((p)[0] * (q)[0] + (p)[1] * (q)[1] + (p)[2] * (q)[2])
+    if (af) {
+        float dir[3] = { xf_f(b + 13), xf_f(b + 14), xf_f(b + 15) }, c, e;
+        if (af == 1) {                                   /* specular: directions only */
+            float pl = sqrtf(DOT3(X.lpos[L], X.lpos[L])), r = pl > 0 ? 1.f / pl : 0;
+            for (int k = 0; k < 3; k++) l[k] = X.lpos[L][k] * r;
+            c = DOT3(n, l) >= 0 ? DOT3(n, dir) : 0;
+            if (c < 0) c = 0;
+            e = c;
+        } else {                                         /* spotlight: the angle, and the distance */
+            for (int k = 0; k < 3; k++) l[k] = dist > 0 ? l[k] / dist : 0;
+            c = DOT3(l, dir);
+            if (c < 0) c = 0;
+            e = dist;
+        }
+        float up = xf_f(b + 4) + xf_f(b + 5) * c + xf_f(b + 6) * c * c, dn = xf_f(b + 7) + xf_f(b + 8) * e + xf_f(b + 9) * e * e;
+        at = up <= 0 ? 0 : dn != 0 ? up / dn : 1.f;
+    } else for (int k = 0; k < 3; k++) l[k] = dist > 0 ? l[k] / dist : 0;
+    if (!df) return at;
+    float d = DOT3(l, n);
+    #undef DOT3
+    return df == 2 && d < 0 ? 0 : d * at;
 }
 
 static void xf_vertex(const gvtx *g, svtx *s) {
@@ -566,17 +605,11 @@ static void xf_vertex(const gvtx *g, svtx *s) {
             float lit[4] = { amb[0], amb[1], amb[2], amb[3] };
             for (int i = 0; i < c->nl; i++) {
                 int L = c->light[i];
-                float d = 1.f;
-                if (c->df) {
-                    float l0 = X.lpos[L][0] - vx, l1 = X.lpos[L][1] - vy, l2 = X.lpos[L][2] - vz;
-                    float ll2 = l0 * l0 + l1 * l1 + l2 * l2;
-                    d = ll2 > 0 ? (l0 * n0 + l1 * n1 + l2 * n2) / sqrtf(ll2) : 0;
-                    if (c->df == 1) d = fabsf(d);
-                    if (d < 0) d = 0;
-                }
+                const float v3[3] = { vx, vy, vz }, n3[3] = { n0, n1, n2 };
+                float d = xf_light(L, c->df, c->af, v3, n3);
                 for (int k = k0; k < k1; k++) lit[k] += X.lcol[L][k] * d;
             }
-            for (int k = k0; k < k1; k++) s->col[ch][k] = mat[k] * (lit[k] > 1 ? 1 : lit[k]);
+            for (int k = k0; k < k1; k++) s->col[ch][k] = mat[k] * (lit[k] > 1 ? 1 : lit[k] < 0 ? 0 : lit[k]);
         }
     }
     /* texture coordinate generation */
@@ -778,6 +811,8 @@ static void raster_tri(const rvtx *a, const rvtx *b, const rvtx *c) {
     int zen = zm & 1, zfunc = (int)((zm >> 1) & 7), zupd = (int)((zm >> 4) & 1);
     int blend = cm & 1, cupd = (int)((cm >> 3) & 1), aupd = (int)((cm >> 4) & 1);
     int dstf = (int)((cm >> 5) & 7), srcf = (int)((cm >> 8) & 7), bsub = (int)((cm >> 11) & 1);
+    int lop = !blend && ((cm >> 1) & 1) ? (int)((cm >> 12) & 15) : 3;    /* a logic operation instead of blending (3: copy) */
+    int dsta = aupd && (s_bp[0x43] & 7) == 1 && ((s_bp[0x42] >> 8) & 1) ? (int)(s_bp[0x42] & 0xFC) : -1;   /* a constant instead of the alpha */
     int aref0 = (int)(ac & 255), aref1 = (int)((ac >> 8) & 255);
     int acomp0 = (int)((ac >> 16) & 7), acomp1 = (int)((ac >> 19) & 7), alogic = (int)((ac >> 22) & 3);
     const tex_entry *tx[8] = { 0 };
@@ -851,6 +886,15 @@ static void raster_tri(const rvtx *a, const rvtx *b, const rvtx *c) {
                 }
                 col = rgba((uint32_t)o[0], (uint32_t)o[1], (uint32_t)o[2], (uint32_t)o[3]);
             }
+            if (lop != 3) {                                /* GX_LO_CLEAR ... GX_LO_SET: bit 0 = (s & d), bit 1 = (s & ~d), bit 2 = (~s & d), bit 3 = (~s & ~d) */
+                uint32_t r = 0;
+                if (lop & 1) r |= col & dst;
+                if (lop & 2) r |= col & ~dst;
+                if (lop & 4) r |= ~col & dst;
+                if (lop & 8) r |= ~col & ~dst;
+                col = r;
+            }
+            if (dsta >= 0) col = (col & 0x00FFFFFFu) | (uint32_t)dsta << 24;
             uint32_t out = dst;
             if (cupd) out = (out & 0xFF000000u) | (col & 0x00FFFFFFu);
             if (aupd) out = (out & 0x00FFFFFFu) | (col & 0xFF000000u);
@@ -1026,9 +1070,36 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
         static int at = -2; static FILE *f;
         if (at == -2) { const char *e = getenv("R3V_DRAW_LOG"); at = -1; if (e && strchr(e, ':')) { at = atoi(e); f = fopen(strchr(e, ':') + 1, "w"); } }
         if (f && (int)gx_frame_count == at)
-            fprintf(f, "%d %d %d %08x %08x %u %u %08x\n", prim, vat, count, (unsigned)(s_cp[0xA0] & 0x03FFFFFF),
+        {
+            fprintf(f, "%d %d %d %08x %08x %u %u %08x", prim, vat, count, (unsigned)(s_cp[0xA0] & 0x03FFFFFF),
                     (unsigned)(((s_bp[0x94] & 0xFFFFFF) << 5) & 0x01FFFFFF), (unsigned)(s_cp[0x30] & 0x3F),
                     (unsigned)((s_bp[0x00] >> 10) & 15) + 1, (unsigned)(s_cp[0x50] | 0));
+            /* channel count, colour and alpha controls, ambient and material, blend, z mode, alpha test, EFB copies so far */
+            fprintf(f, " ch%u c%05x %05x a%05x %05x amb%08x %08x mat%08x %08x bl%06x z%02x at%06x\n", (unsigned)(s_xf[0x1009] & 3),
+                    (unsigned)s_xf[0x100E], (unsigned)s_xf[0x100F], (unsigned)s_xf[0x1010], (unsigned)s_xf[0x1011],
+                    (unsigned)s_xf[0x100A], (unsigned)s_xf[0x100B], (unsigned)s_xf[0x100C], (unsigned)s_xf[0x100D],
+                    (unsigned)(s_bp[0x41] & 0xFFFFFF), (unsigned)(s_bp[0x40] & 0x1F), (unsigned)(s_bp[0xF3] & 0xFFFFFF));
+            {   int nst = (int)((s_bp[0x00] >> 10) & 15) + 1;
+                for (int st = 0; st < nst; st++) {
+                    uint32_t o = s_bp[0x28 + st / 2] >> ((st & 1) ? 12 : 0), kk = s_bp[0xF6 + st / 2];
+                    fprintf(f, "   tev %d colour %06x alpha %06x map %u coord %u on %u ras %u ksel %u %u\n", st, (unsigned)(s_bp[0xC0 + 2 * st] & 0xFFFFFF),
+                            (unsigned)(s_bp[0xC1 + 2 * st] & 0xFFFFFF), (unsigned)(o & 7), (unsigned)((o >> 3) & 7), (unsigned)((o >> 6) & 1), (unsigned)((o >> 7) & 7),
+                            (unsigned)((kk >> ((st & 1) ? 14 : 4)) & 31), (unsigned)((kk >> ((st & 1) ? 19 : 9)) & 31));
+                }
+                fprintf(f, "   regs %06x %06x | %06x %06x | %06x %06x | %06x %06x  tex0 %06x %06x  genmode %06x fog %06x %06x\n",
+                        (unsigned)(s_bp[0xE0] & 0xFFFFFF), (unsigned)(s_bp[0xE1] & 0xFFFFFF), (unsigned)(s_bp[0xE2] & 0xFFFFFF), (unsigned)(s_bp[0xE3] & 0xFFFFFF),
+                        (unsigned)(s_bp[0xE4] & 0xFFFFFF), (unsigned)(s_bp[0xE5] & 0xFFFFFF), (unsigned)(s_bp[0xE6] & 0xFFFFFF), (unsigned)(s_bp[0xE7] & 0xFFFFFF),
+                        (unsigned)(s_bp[0x88] & 0xFFFFFF), (unsigned)(s_bp[0x80] & 0xFFFFFF), (unsigned)(s_bp[0x00] & 0xFFFFFF), (unsigned)(s_bp[0xF1] & 0xFFFFFF), (unsigned)(s_bp[0xF2] & 0xFFFFFF));
+            }
+            uint32_t m = (((s_xf[0x100E] | s_xf[0x100F]) >> 2) & 15) | ((((s_xf[0x100E] | s_xf[0x100F]) >> 11) & 15) << 4);
+            if (!((s_xf[0x100E] | s_xf[0x100F]) & 2)) m = 0;
+            for (int L = 0; L < 8; L++) if (m & (1u << L)) {
+                uint32_t b = 0x600 + (uint32_t)L * 16;
+                fprintf(f, "   light %d colour %08x cos %g %g %g dist %g %g %g pos %g %g %g dir %g %g %g\n", L, (unsigned)s_xf[b + 3],
+                        xf_f(b + 4), xf_f(b + 5), xf_f(b + 6), xf_f(b + 7), xf_f(b + 8), xf_f(b + 9),
+                        xf_f(b + 10), xf_f(b + 11), xf_f(b + 12), xf_f(b + 13), xf_f(b + 14), xf_f(b + 15));
+            }
+        }
         else if (f && (int)gx_frame_count > at) { fclose(f); f = NULL; }
     }
 #endif
@@ -1056,6 +1127,31 @@ static void draw_primitive(int prim, int vat, const uint8_t *data, int count) {
     }
 #endif
     for (int i = 0; i < count; i++) decode_vertex(&p, vat, &gs[i]);
+#ifndef __vita__
+    {   static int on = -1;                     /* R3V_COLOR_LOG=1 (analysis): the vertex colours of each draw */
+        if (on < 0) on = getenv("R3V_COLOR_LOG") != NULL;
+        if (on && count > 0) {
+            float a[4] = { 0 }, m[4] = { 0 };
+            for (int i = 0; i < count; i++) for (int k = 0; k < 4; k++) { a[k] += gs[i].col[0][k]; if (gs[i].col[0][k] > m[k]) m[k] = gs[i].col[0][k]; }
+            host_log("colour: %d vertices, vcd %05x, avg %.0f %.0f %.0f %.0f max %.0f %.0f %.0f %.0f array %08x stride %u fmt %u", count, (unsigned)(s_cp[0x50] & 0x1FFFF),
+                     255 * a[0] / count, 255 * a[1] / count, 255 * a[2] / count, 255 * a[3] / count, 255 * m[0], 255 * m[1], 255 * m[2], 255 * m[3],
+                     (unsigned)(s_cp[0xA2] & 0x03FFFFFF), (unsigned)(s_cp[0xB2] & 255), (unsigned)((s_cp[0x70 + vat] >> 14) & 7));
+            int nst = (int)((s_bp[0x00] >> 10) & 15) + 1, seen = 0;
+            for (int st = 0; st < nst; st++) {
+                uint32_t o = s_bp[0x28 + st / 2] >> ((st & 1) ? 12 : 0);
+                if (!(o & 64) || (seen & (1 << (o & 7)))) continue;
+                seen |= 1 << (o & 7);
+                const tex_entry *te = get_texture((int)(o & 7));
+                if (!te || !te->px) continue;
+                double q[4] = { 0 }; uint32_t np = te->w * te->h;
+                for (uint32_t i = 0; i < np; i++) for (int k = 0; k < 4; k++) q[k] += (te->px[i] >> (8 * k)) & 255;
+                host_log("    texture %u: %ux%u format %u at %08x avg %.0f %.0f %.0f %.0f; coords from %.2f %.2f; mode %06x", (unsigned)(o & 7), (unsigned)te->w, (unsigned)te->h,
+                         (unsigned)te->fmt, (unsigned)(te->addr & 0x1FFFFFF), q[0] / np, q[1] / np, q[2] / np, q[3] / np, gs[0].tex[(o >> 3) & 7][0], gs[0].tex[(o >> 3) & 7][1],
+                         (unsigned)(s_bp[0x80 + (o & 3)] & 0xFFFFFF));
+            }
+        }
+    }
+#endif
     uint64_t t1 = host_time_us();
 #ifdef R3V_HAVE_GL
     if (s_gl && gl_xf_active()) {               /* the GPU transforms and lights */
@@ -1320,7 +1416,12 @@ void gx_perf_report(void) {
     {   extern uint32_t gc_vid_frames; extern uint64_t gc_vid_us, gk_switch_us; extern uint32_t gk_thread_switches;
         static uint32_t vf_last, ts_last; static uint64_t vu_last, su_last;
         uint32_t vf = gc_vid_frames - vf_last, ts = gk_thread_switches - ts_last;
-        if (vf) host_log("perf:   film: %.1f frames/s converted (%.2f ms each)", vf * 1e6 / dt, (double)(gc_vid_us - vu_last) / 1000.0 / vf);
+        if (vf) {
+            extern uint64_t gc_viddec_us; static uint64_t vd_last;
+            host_log("perf:   film: %.1f frames/s converted (%.2f ms each), pictures decoded in %.2f ms each", vf * 1e6 / dt, (double)(gc_vid_us - vu_last) / 1000.0 / vf,
+                     (double)(gc_viddec_us - vd_last) / 1000.0 / vf);
+            vd_last = gc_viddec_us;
+        }
         if (ts) host_log("perf:   thread switches: %.0f us each on average, %.1f%% of the time", (double)(gk_switch_us - su_last) / ts, 100.0 * (double)(gk_switch_us - su_last) / dt);
         vf_last = gc_vid_frames; vu_last = gc_vid_us; ts_last = gk_thread_switches; su_last = gk_switch_us;
     }
@@ -1778,8 +1879,15 @@ static void gx_feed_now(const uint8_t *data, uint32_t len) {
     if (s_dump_state == 3) dump_after_feed();
 }
 
-/* R3V_GXREPLAY: draw a frame dump again (headless build, no game) */
+/* R3V_GXREPLAY: draw a frame dump again (headless build, no game).
+ * R3V_GXREPLAY_N=n draws it n times: a frame can depend on what the one before left
+ * in the EFB (its alpha counts shadows) */
+static void gx_replay_once(const char *path);
 void gx_replay(const char *path) {
+    int n = getenv("R3V_GXREPLAY_N") ? atoi(getenv("R3V_GXREPLAY_N")) : 1;
+    for (int i = 0; i < n; i++) gx_replay_once(path);
+}
+static void gx_replay_once(const char *path) {
     extern uint32_t gx_efb_copies;
     FILE *f = fopen(path, "rb");
     if (!f) host_fatal("cannot open %s", path);

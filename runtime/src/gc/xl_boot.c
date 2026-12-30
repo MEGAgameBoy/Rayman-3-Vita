@@ -140,6 +140,8 @@ void hle_fill_mem(CPU *restrict c);
 void hle_OSLink(CPU *restrict c, gk_func orig);
 void hle_OSUnlink(CPU *restrict c, gk_func orig);
 void hle_vid_yuv2rgba(CPU *restrict c, gk_func orig);
+void hle_vid_pb_pic(CPU *restrict c, gk_func orig);
+void hle_vid_i_plane(CPU *restrict c, gk_func orig);
 void hle_vid_mc_copy(CPU *restrict c);
 void hle_vid_mc_h(CPU *restrict c);
 void hle_vid_mc_v(CPU *restrict c);
@@ -152,6 +154,8 @@ static const struct { const char *name; void *fn; int orig; } k_hle[] = {
     { "hle_OSLink", (void *)hle_OSLink, 1 },
     { "hle_OSUnlink", (void *)hle_OSUnlink, 1 },
     { "hle_vid_yuv2rgba", (void *)hle_vid_yuv2rgba, 1 },
+    { "hle_vid_pb_pic", (void *)hle_vid_pb_pic, 1 },
+    { "hle_vid_i_plane", (void *)hle_vid_i_plane, 1 },
     { "hle_vid_mc_copy", (void *)hle_vid_mc_copy, 0 },
     { "hle_vid_mc_h", (void *)hle_vid_mc_h, 0 },
     { "hle_vid_mc_v", (void *)hle_vid_mc_v, 0 },
@@ -280,6 +284,19 @@ static void add_hooks(const xl_hook_cfg *h, int n) {
         if (j == sizeof k_hle / sizeof k_hle[0]) { host_log("translator: no host function %s", h[k].name); continue; }
         S.hooks[S.nhooks++] = (hook){ h[k].addr, k_hle[j].fn, k_hle[j].orig, at && !strcmp(at, "@abi"), k_hle[j].name };
     }
+}
+/* the host version of a function that is hooked with its original at hand
+ * (name@orig), for code files made before that hook existed (xl_module.c) */
+void *xl_orig_hook(int k, uint32_t *addr) {
+    if (k >= xl_cfg.nsp_hooks) return NULL;
+    const char *at = strchr(xl_cfg.sp_hooks[k].name, '@');
+    *addr = xl_cfg.sp_hooks[k].addr;
+    if (at && !strcmp(at, "@orig"))
+        for (size_t j = 0; j < sizeof k_hle / sizeof k_hle[0]; j++)
+            if (k_hle[j].orig && !strncmp(k_hle[j].name, xl_cfg.sp_hooks[k].name, (size_t)(at - xl_cfg.sp_hooks[k].name)) &&
+                !k_hle[j].name[at - xl_cfg.sp_hooks[k].name]) return k_hle[j].fn;
+    *addr = 0;
+    return (void *)1;                                    /* another kind: go on with the next */
 }
 /* XL_PROFILE=file (tests under qemu): basic-block counters, written out at
  * exit as one line per translated instruction (guest address, function,
