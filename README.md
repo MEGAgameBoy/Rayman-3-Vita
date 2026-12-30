@@ -87,24 +87,26 @@ The VPK can translate the game by itself at every start, but then it starts slow
 and runs slower. The game code file is the game's code compiled on your PC from your
 own disc. Make it once (and again after each update of the VPK):
 
-1. Install **Python 3.11 or newer** (once). On Windows, get it from
-   [python.org](https://www.python.org/downloads/), and on the installer's first page
-   tick **Add python.exe to PATH** before clicking *Install Now*. On Linux it's
-   usually there already (`python3 --version`).
-2. Download `Rayman3Vita-code-builder.zip` from the same release as the VPK and unzip
-   it anywhere.
-3. Drag your `.iso` onto `build_code_windows.bat` in the unzipped folder. On Linux, in
-   that folder: `python3 build_code.py your.iso`.
-   - The first time, it downloads an ARM compiler (the Arm GNU Toolchain, a few
-     hundred MB) into `%LOCALAPPDATA%\Rayman3Vita` (`~/.cache/rayman3vita` on Linux)
-     and keeps it for the next time. Nothing else is installed. If you already have
-     VitaSDK or `arm-none-eabi-gcc`, it uses that instead.
-   - It takes about 5-15 minutes, depending on the PC.
-4. When it's done, `r3v_code.bin` is next to your `.iso` on the PC. Copy it into
-   `ux0:data/r3vita/` on the Vita.
+1. **Install Python** (once): get the newest version from
+   [python.org/downloads](https://www.python.org/downloads/). If the installer's first page
+   has a box *Add python.exe to PATH*, tick it. On Linux it's usually there already
+   (version 3.11 or newer is needed).
+2. **Download `Rayman3Vita_code_builder.py`** from the
+   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest) and put it in
+   the same folder as your `.iso`.
+3. **Double-click it.** It finds the `.iso` by itself (if it's somewhere else, a window
+   asks you where). On Linux: `python3 Rayman3Vita_code_builder.py`.
+   - The first time, it downloads an ARM compiler (130 to 300 MB) into its own folder.
+     Nothing else is installed on your PC.
+   - It takes about 5 to 15 minutes. Leave the window open until it says **DONE**.
+4. **Copy `r3v_code.bin`**, which is now next to your `.iso`, into `ux0:data/r3vita/` on
+   the Vita.
 
-No WSL or Linux install is needed any more. (`bash build_vpk_linux.sh --code your.iso`
-still works on Linux too.)
+If the file opens in a text editor instead of running, right-click it, *Open with*,
+*Python*. If the builder stops, it says why and what to do.
+
+You can delete the builder's folder afterwards (`%LOCALAPPDATA%\Rayman3Vita`, or
+`~/.cache/rayman3vita` on Linux); it would then download the compiler again next time.
 
 *Check:* the game doesn't show a warning about the game code file at start-up.
 

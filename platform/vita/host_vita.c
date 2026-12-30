@@ -666,8 +666,8 @@ static const char *startup_checks(void) {
                 "a slower game.",
                 "",
                 "Make it on your PC from your disc image with",
-                "build_code_windows.bat (see the guide on the GitHub page),",
-                "then copy it into ux0:data/r3vita/.",
+                "Rayman3Vita_code_builder.py (see the guide on the GitHub",
+                "page), then copy it into ux0:data/r3vita/.",
                 "",
                 "(R3V_CODE_FILE=0 in config.txt hides this message.)",
                 NULL };

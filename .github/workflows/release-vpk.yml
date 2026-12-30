@@ -43,17 +43,10 @@ jobs:
           cmake --build build-codefile --target r3v_code_file
           arm-vita-eabi-readelf -rW build-codefile/r3v_code.elf | awk '/R_ARM/ {print $3}' | sort | uniq -c
 
-      - name: The game code file builder (Python, Windows and Linux; no game data)
+      - name: The game code file builder, one Python file (no game data)
         run: |
-          d=build-release/Rayman3Vita-code-builder
-          rm -rf "$d" && mkdir -p "$d"
-          cp --parents build_code.py build_code_windows.bat LICENSE \
-             tools/prepare_game.py tools/find_os_symbols.py tools/make_code_file.py \
-             runtime/src/gc/xl_imports.txt runtime/src/gc/xl_module_abi.c "$d"/
-          cp -r --parents tools/gekkorecomp config runtime/include "$d"/
-          find "$d" -name __pycache__ -prune -exec rm -rf {} +
-          python3 "$d/build_code.py" --check
-          (cd build-release && rm -f Rayman3Vita-code-builder.zip && zip -qr Rayman3Vita-code-builder.zip Rayman3Vita-code-builder)
+          python3 tools/pack_code_builder.py build-release/Rayman3Vita_code_builder.py
+          python3 build-release/Rayman3Vita_code_builder.py --check
 
       - name: Keep the VPK
         uses: actions/upload-artifact@v4
@@ -61,7 +54,7 @@ jobs:
           name: Rayman3Vita-vpk
           path: |
             build-release/Rayman3Vita.vpk
-            build-release/Rayman3Vita-code-builder.zip
+            build-release/Rayman3Vita_code_builder.py
             build_vpk_linux.sh
 
       - name: Publish the release
@@ -71,7 +64,7 @@ jobs:
         run: |
           notes=docs/release_notes.md
           [ -f "$notes" ] || { echo "Rayman 3 Vita $GITHUB_REF_NAME" > /tmp/notes.md; notes=/tmp/notes.md; }
-          files="build-release/Rayman3Vita.vpk build-release/Rayman3Vita-code-builder.zip build_vpk_windows.bat build_vpk_linux.sh"
+          files="build-release/Rayman3Vita.vpk build-release/Rayman3Vita_code_builder.py build_vpk_windows.bat build_vpk_linux.sh"
           # a release made on the website first (which makes the tag) gets the files added
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --clobber

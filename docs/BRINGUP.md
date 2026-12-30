@@ -1635,3 +1635,21 @@ registers and the pad status registers, a few hundred accesses a frame, which th
 handlers serve without waiting. The 3% of game-thread time the Vita's profile puts in
 `[hardware registers]` is more than those handlers should cost, so the next device log
 with `R3V_REG_STATS=1` should show what it is.
+
+## The code file builder as one file
+
+`r3v_code.bin` used to need WSL on Windows, which stopped people (issues 1 and 3). The
+builder is now one Python file, `Rayman3Vita_code_builder.py`: `build_code.py` with the
+tools it needs inside (`tools/pack_code_builder.py`). Double-clicked, it takes the disc
+image from its own folder or asks for it, checks it (the same reasons as the start-up
+screen: other version, compressed, NKit), downloads the Arm GNU Toolchain once (SHA-256
+checked against the values in the script), and compiles. After a failure it leaves
+`Rayman3Vita_builder_log.txt`.
+
+Arm's Windows package has no top folder in its zip, unlike the Linux and macOS ones; the
+first Python builder expected one and could not have worked on Windows. The workflow
+`code-builder.yml` now runs the whole build on Windows, Linux and macOS with a made-up disc
+(`tests/codebuilder`), from a folder with spaces and accents in its name. The three
+systems make the same file, byte for byte.
+
+`build_code_windows.bat` is gone.

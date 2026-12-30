@@ -1,5 +1,5 @@
 /* The game code file: the game's code compiled on a PC from the player's own
- * disc (scripts/build_game.sh --code-file, build_code_windows.bat), loaded by
+ * disc (scripts/build_game.sh --code-file, build_code.py), loaded by
  * the self-translating program instead of translating at start-up.
  *
  * The file is a relocatable ARM ELF object (the generated C of tools/gekkorecomp,
@@ -332,9 +332,9 @@ fail:
         }
         l[n++] = "";
         l[n++] = "The game is translated instead: a longer start and a slower";
-        l[n++] = "game. Make the file again on your PC with build_code_windows.bat";
-        l[n++] = "from the same version as this VPK, then copy it into";
-        l[n++] = "ux0:data/r3vita/.";
+        l[n++] = "game. Make the file again on your PC with the";
+        l[n++] = "Rayman3Vita_code_builder.py of the same version as this VPK,";
+        l[n++] = "then copy it into ux0:data/r3vita/.";
         l[n] = NULL;
         host_warning_screen(l);
     }

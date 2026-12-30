@@ -64,13 +64,16 @@ ARM_HOSTS = {  # (system, machine) -> package host part, archive type, SHA-256
                            "f074615953f76036e9a51b87f6577fdb4ed8e77d3322a6f68214e92e7859888f"),
     ("Windows", "ARM64"): ("mingw-w64-x86_64", "zip",
                            "f074615953f76036e9a51b87f6577fdb4ed8e77d3322a6f68214e92e7859888f"),   # runs under Windows' emulation
-    ("Windows", "x86"): ("mingw-w64-i686", "zip", None),
+    ("Windows", "x86"): ("mingw-w64-i686", "zip",
+                         "6facb152ce431ba9a4517e939ea46f057380f8f1e56b62e8712b3f3b87d994e1"),
     ("Linux", "x86_64"): ("x86_64", "tar.xz",
                           "62a63b981fe391a9cbad7ef51b17e49aeaa3e7b0d029b36ca1e9c3b2a9b78823"),
-    ("Linux", "aarch64"): ("aarch64", "tar.xz", None),
+    ("Linux", "aarch64"): ("aarch64", "tar.xz",
+                           "87330bab085dd8749d4ed0ad633674b9dc48b237b61069e3b481abd364d0a684"),
     ("Darwin", "arm64"): ("darwin-arm64", "tar.xz",
                           "c7c78ffab9bebfce91d99d3c24da6bf4b81c01e16cf551eb2ff9f25b9e0a3818"),
-    ("Darwin", "x86_64"): ("darwin-x86_64", "tar.xz", None),
+    ("Darwin", "x86_64"): ("darwin-x86_64", "tar.xz",
+                           "2d9e717dd4f7751d18936ae1365d25916534105ebcb7583039eff1092b824505"),
 }
 
 # The Vita's CPU, as VitaSDK's compiler is configured; given explicitly so that
@@ -436,9 +439,6 @@ def install_toolchain():
                            "again: it carries on where it stopped.%s\nOr download the file above in your browser, put "
                            "it in %s and start this again." % (hint, dl))
         got = sha256_of(arc)
-        if not host[2]:
-            say("  SHA-256 %s" % got)
-            break
         if got == host[2]:
             break
         os.remove(arc)
