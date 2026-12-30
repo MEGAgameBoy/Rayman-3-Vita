@@ -1,60 +1,72 @@
 #!/usr/bin/env python3
-"""Rayman 3 Vita: make the game code file (r3v_code.bin) from YOUR disc image.
+"""Rayman 3 Vita: makes the game code file (r3v_code.bin) from YOUR disc image.
 
-    Windows: drag the disc image (.iso) onto build_code_windows.bat, or run
-             py build_code.py "D:\\games\\Rayman 3.iso"
-    Linux:   python3 build_code.py ~/games/rayman3.iso
+    1. Put this file in the same folder as your Rayman 3 disc image (.iso).
+    2. Double-click it. On Linux, in a terminal:  python3 <this file>
+    3. Wait. r3v_code.bin appears next to the disc image.
+    4. Copy r3v_code.bin to ux0:data/r3vita/ on your Vita.
 
-It reads the game's code from your Rayman 3 disc image (PAL, GRHP41), turns it
-into C and compiles that for the Vita's CPU. The release VPK then loads it instead
-of translating the game at every start, so the game starts faster and runs
-faster. Copy r3v_code.bin, written next to the disc image, to ux0:data/r3vita/.
+If the disc image is somewhere else, a window asks where it is. You can also
+give it on the command line:  python3 <this file> "path to the game.iso"
 
-Needs Python 3.11 or newer, and an ARM compiler: an installed VitaSDK
-(arm-vita-eabi-gcc) or arm-none-eabi-gcc is used when there is one; otherwise
-the Arm GNU Toolchain is downloaded once from developer.arm.com (a few hundred
-MB) into a cache folder, and only the parts the build uses are kept. Nothing else
-is installed.
+It reads the game's code from your disc image (Rayman 3, GameCube, European
+version, GRHP41), turns it into C and compiles that for the Vita's CPU. The game
+then starts faster and runs faster than when the Vita translates it at start-up.
 
-The file is made from your game: keep it to yourself.
+Needs Python 3.11 or newer. The first time, it downloads an ARM compiler (the Arm
+GNU Toolchain, from developer.arm.com) into its own folder; nothing is installed
+on the computer. An installed VitaSDK or arm-none-eabi-gcc is used if it works.
+
+r3v_code.bin is made from your game: keep it to yourself.
 
 Options:
   --out FILE        where to write r3v_code.bin (default: next to the disc image)
   --cc PATH         the C compiler to use (arm-vita-eabi-gcc or arm-none-eabi-gcc)
-  --jobs N          compile N files at a time (default: the number of CPU threads)
-  --work DIR        work folder (default: a cache folder, see below)
+  --jobs N          compile N files at a time (default: from the CPU and memory)
+  --work DIR        work folder (default: inside the builder's folder, see below)
   --keep            keep the generated code and objects in the work folder
-  --no-pause        don't wait for Enter at the end (Windows)
+  --no-pause        don't wait for Enter at the end
+  --clean           delete the builder's folder (compiler and work files) and stop
 
-Cache and work folder: %LOCALAPPDATA%\\Rayman3Vita on Windows,
+The builder's folder: %LOCALAPPDATA%\\Rayman3Vita on Windows,
 ~/.cache/rayman3vita on Linux and macOS.
 """
 
+import os
+import sys
+
+# the folder this file is in (Downloads, usually) is not a place to import from
+sys.path[:] = [p for p in sys.path if p and os.path.abspath(p) != os.path.dirname(os.path.abspath(__file__))]
+
+import base64
 import concurrent.futures
 import hashlib
-import os
+import io
 import platform
+import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import time
+import traceback
+import urllib.error
 import urllib.request
 import zipfile
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = HERE                # where the builder's tools are; the one-file version unpacks them (setup_root)
 
-# Arm GNU Toolchain release used when no ARM compiler is installed
+# The Arm GNU Toolchain package used when no ARM compiler is installed
 ARM_VERSION = "14.2.rel1"
-ARM_URL = "https://developer.arm.com/-/media/Files/downloads/gnu/{v}/binrel/{name}"
-ARM_HOSTS = {  # (system, machine) -> package host part, archive type
-    ("Windows", "AMD64"): ("mingw-w64-x86_64", "zip"),
-    ("Windows", "x86"): ("mingw-w64-i686", "zip"),
-    ("Windows", "ARM64"): ("mingw-w64-i686", "zip"),  # runs under emulation
-    ("Linux", "x86_64"): ("x86_64", "tar.xz"),
-    ("Linux", "aarch64"): ("aarch64", "tar.xz"),
-    ("Darwin", "arm64"): ("darwin-arm64", "tar.xz"),
-    ("Darwin", "x86_64"): ("darwin-x86_64", "tar.xz"),
+ARM_URLS = ["https://developer.arm.com/-/media/Files/downloads/gnu/{v}/binrel/{name}"]
+ARM_HOSTS = {  # (system, machine) -> package host part, archive type, SHA-256
+    ("Windows", "AMD64"): ("mingw-w64-x86_64", "zip", None),
+    ("Windows", "ARM64"): ("mingw-w64-x86_64", "zip", None),   # runs under Windows' emulation
+    ("Windows", "x86"): ("mingw-w64-i686", "zip", None),
+    ("Linux", "x86_64"): ("x86_64", "tar.xz", None),
+    ("Linux", "aarch64"): ("aarch64", "tar.xz", None),
+    ("Darwin", "arm64"): ("darwin-arm64", "tar.xz", None),
+    ("Darwin", "x86_64"): ("darwin-x86_64", "tar.xz", None),
 }
 
 # The Vita's CPU, as VitaSDK's compiler is configured; given explicitly so that
@@ -63,382 +75,643 @@ TARGET_FLAGS = ["-march=armv7-a", "-mtune=cortex-a9", "-mfpu=neon", "-mfloat-abi
 # The same flags as the CMake rule for r3v_code.bin (CMakeLists.txt, r3v_code_objs).
 CODE_FLAGS = ["-O2", "-w", "-fno-strict-aliasing", "-fno-pic", "-fno-unwind-tables",
               "-fno-asynchronous-unwind-tables", "-fno-common", "-fno-stack-protector", "-DGK_FAST_FP"]
+MB_PER_JOB = 800           # memory one compile can need
 
+GAME_ID = "GRHP41"
 WINDOWS = os.name == "nt"
+ISSUES = "https://github.com/MEGAgameBoy/Rayman-3-Vita/issues"
+CONVERT = ("Turn it into a plain .iso first: open it in the Dolphin emulator's game list, right-click the game, "
+           "choose \"Convert File...\", format \"ISO\".")
 
 
 class Stop(Exception):
-    pass
+    """Something the player has to know or do: shown without a traceback."""
+
+
+LOG = []
 
 
 def say(msg=""):
+    LOG.append(msg)
     print(msg, flush=True)
 
 
-def cache_dir():
-    if WINDOWS:
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        return os.path.join(base, "Rayman3Vita")
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(base, "rayman3vita")
+def progress(msg):
+    print("\r  " + msg.ljust(60), end="", flush=True)
+
+
+def base_dir():
+    """The builder's own folder: the compiler and the work files."""
+    if not WINDOWS:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        return os.path.join(base, "rayman3vita")
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    # GCC for Windows can't always open paths with letters outside the PC's own
+    # alphabet (a user folder with an accent in its name, say)
+    if not base.isascii():
+        base = os.environ.get("PROGRAMDATA") or "C:\\ProgramData"
+    return os.path.join(base, "Rayman3Vita")
 
 
 def run(cmd, **kw):
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                       encoding="utf-8", errors="replace", **kw)
+    env = dict(os.environ, PYTHONUTF8="1", LC_ALL="C")
+    env.update(kw.pop("env", {}))
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                       encoding="utf-8", errors="replace", env=env, **kw)
     return r.returncode, r.stdout
 
 
-# ---------------------------------------------------------------- the compiler
+def remove_tree(path):
+    for i in range(5):                       # antivirus can hold new files for a moment
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def free_mb(path):
+    while not os.path.isdir(path):
+        path = os.path.dirname(path)
+    return shutil.disk_usage(path).free >> 20
+
+
+# ------------------------------------------------------------ the disc image
+
+def iso_problem(path):
+    """None when the file is a disc image the builder can use, else what is wrong with it."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read(0x440)
+            f.seek(0x8001)
+            pc = f.read(5) == b"CD001"
+    except OSError as e:
+        return "it can't be opened (%s)." % (e.strerror or e)
+    if d[:4] in (b"RVZ\x01", b"WIA\x01", b"CISO", b"WBFS") or d[:4] == b"\x01\xc0\x0b\xb1":
+        return "it is a compressed disc image. " + CONVERT
+    if d[:4] == b"PK\x03\x04" or d[:4] == b"Rar!" or d[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "it is an archive (.zip, .7z, .rar). Extract it first and use the .iso inside."
+    if d[0x200:0x204] == b"NKIT":
+        return "it is an NKit image, with parts of the disc removed. " + CONVERT
+    is_gc = d[0x1C:0x20] == b"\xc2\x33\x9f\x3d"
+    gid = d[:6].decode("latin-1")
+    if is_gc and gid == GAME_ID:
+        return None
+    if is_gc and gid[:3] == "GRH":
+        region = {"E": "the American version", "J": "the Japanese version"}.get(gid[3], "another version")
+        return ("it is %s of Rayman 3 (%s). Only the European (PAL) GameCube version works (%s)."
+                % (region, gid, GAME_ID))
+    if is_gc:
+        title = d[0x20:0x60].split(b"\0")[0].decode("latin-1").strip()
+        return "it is another game: %s (%s)." % (title, gid)
+    if d[0x18:0x1C] == b"\x5d\x1c\x9e\xa3":
+        return "it is a Wii disc. The GameCube version of Rayman 3 is needed."
+    if pc:
+        return "it isn't a GameCube disc (a PC or PlayStation 2 disc, probably). The GameCube version is needed."
+    return "it isn't a GameCube disc image, or it is damaged."
+
+
+def isos_in(folder):
+    good, bad = [], []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return good, bad
+    for n in names:
+        if n.lower().endswith((".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wbfs", ".wia")):
+            p = os.path.join(folder, n)
+            if os.path.isfile(p):
+                why = iso_problem(p)
+                if why:
+                    bad.append((n, why))
+                else:
+                    good.append(p)
+    return good, bad
+
+
+def ask_for_iso():
+    """A file window; without one (no tkinter, no display), a question in the terminal."""
+    try:
+        import tkinter
+        from tkinter import filedialog, messagebox
+        root = tkinter.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except tkinter.TclError:
+            pass
+    except Exception:
+        root = None
+    try:
+        while True:
+            if root:
+                say("Choose your Rayman 3 disc image in the window that just opened.")
+                p = filedialog.askopenfilename(parent=root, title="Choose your Rayman 3 disc image (.iso)",
+                                               filetypes=[("Disc images", "*.iso *.gcm"), ("All files", "*.*")])
+            else:
+                say("Drag your Rayman 3 disc image (.iso) into this window, then press Enter:")
+                try:
+                    p = input("> ").strip().strip("'\"").replace("\\ ", " " if not WINDOWS else "\\ ")
+                except EOFError:
+                    p = ""
+            if not p:
+                raise Stop("No disc image was chosen. Put this file in the same folder as your Rayman 3 .iso and "
+                           "start it again.")
+            why = iso_problem(p)
+            if not why:
+                return p
+            msg = "%s can't be used: %s" % (os.path.basename(p), why)
+            say(msg)
+            if root:
+                messagebox.showwarning("Rayman 3 Vita", msg, parent=root)
+    finally:
+        if root:
+            root.destroy()
+
+
+def find_iso(arg):
+    if arg and not os.path.isdir(arg):
+        if not os.path.isfile(arg):
+            raise Stop("Can't find the disc image %s" % arg)
+        why = iso_problem(arg)
+        if why:
+            raise Stop("%s can't be used: %s" % (os.path.basename(arg), why))
+        return os.path.abspath(arg)
+    folders = [arg] if arg else [HERE] + ([os.getcwd()] if os.path.abspath(os.getcwd()) != HERE else [])
+    for d in folders:
+        good, bad = isos_in(d)
+        if good:
+            return os.path.abspath(good[0])
+        for n, why in bad:
+            say("%s can't be used: %s" % (n, why))
+            say()
+    return os.path.abspath(ask_for_iso())
+
+
+# --------------------------------------------------------------- the compiler
 
 def compiler_works(cc):
+    """The compiler's target when it runs and can build for the Vita, else None."""
     try:
         code, out = run([cc, "-dumpmachine"])
     except OSError:
         return None
-    if code != 0:
-        return None
     machine = out.strip()
-    if not machine.startswith("arm"):
+    if code != 0 or not machine.startswith("arm"):
         return None
-    return machine
+    d = os.path.join(base_dir(), "test")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "t.c"), "w", encoding="utf-8") as f:
+        f.write("#include <stdint.h>\n#include <string.h>\n#include <math.h>\n#include <arm_neon.h>\n"
+                "uint32_t t(const void *p, double x) { uint32_t v; memcpy(&v, p, 4); return v + (uint32_t)floor(x); }\n"
+                "float32x4_t n(float32x4_t a, float32x4_t b) { return vmulq_f32(a, b); }\n")
+    code, compiler_works.why = run([cc] + compile_flags(machine) + ["-c", "t.c", "-o", "t.o"], cwd=d)
+    if code == 0:
+        code, compiler_works.why = run([cc, "-r", "-nostdlib", "-o", "t.elf", "t.o"], cwd=d)
+    return machine if code == 0 else None
 
 
-def find_compiler(cc_arg):
-    """An installed ARM compiler, or None."""
+compiler_works.why = ""
+
+
+def compile_flags(machine):
+    return CODE_FLAGS + ([] if "vita" in machine else TARGET_FLAGS + ["-D__vita__"])
+
+
+def toolchain_dir():
+    return os.path.join(base_dir(), "toolchain", ARM_VERSION)
+
+
+def find_compiler(cc_arg, only_own):
+    """An ARM compiler that is already here, or None."""
+    if cc_arg:
+        m = compiler_works(cc_arg)
+        if not m:
+            raise Stop("--cc %s: that can't build for the Vita.\n%s" % (cc_arg, compiler_works.why[-2000:]))
+        return cc_arg, m
     exe = ".exe" if WINDOWS else ""
     cands = []
-    if cc_arg:
-        cands.append(cc_arg)
-    vitasdk = os.environ.get("VITASDK")
-    for base in filter(None, [vitasdk, "/usr/local/vitasdk", os.path.expanduser("~/vitasdk"), "C:\\vitasdk"]):
-        cands.append(os.path.join(base, "bin", "arm-vita-eabi-gcc" + exe))
-    for name in ("arm-vita-eabi-gcc", "arm-none-eabi-gcc"):
-        p = shutil.which(name)
-        if p:
-            cands.append(p)
-    # one downloaded by an earlier run
-    tc = os.path.join(cache_dir(), "toolchain")
-    if os.path.isdir(tc):
-        for d in sorted(os.listdir(tc)):
-            cands.append(os.path.join(tc, d, "bin", "arm-none-eabi-gcc" + exe))
+    if not only_own:
+        for base in filter(None, [os.environ.get("VITASDK"), "/usr/local/vitasdk", os.path.expanduser("~/vitasdk"),
+                                  "C:\\vitasdk"]):
+            cands.append(os.path.join(base, "bin", "arm-vita-eabi-gcc" + exe))
+        cands += [shutil.which(n) for n in ("arm-vita-eabi-gcc", "arm-none-eabi-gcc")]
+    try:                                     # the one an earlier run downloaded
+        with open(os.path.join(toolchain_dir(), "ready.txt"), encoding="utf-8") as f:
+            cands.append(os.path.join(toolchain_dir(), f.read().strip()))
+    except OSError:
+        pass
     for c in cands:
-        if os.path.isfile(c) or shutil.which(c):
+        if c and os.path.isfile(c):
             m = compiler_works(c)
             if m:
                 return c, m
-            if c == cc_arg:
-                raise Stop("--cc %s: that doesn't run as an ARM compiler" % c)
     return None
 
 
 def download(url, dest):
+    """Into dest; carries on where it stopped when the connection drops."""
     tmp = dest + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "rayman3vita-build-code"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        last = 0.0
-        while True:
-            b = r.read(1 << 20)
-            if not b:
-                break
-            f.write(b)
-            done += len(b)
-            now = time.time()
-            if now - last > 1:
-                last = now
-                if total:
-                    print("\r  %d of %d MB" % (done >> 20, total >> 20), end="", flush=True)
-                else:
-                    print("\r  %d MB" % (done >> 20), end="", flush=True)
-    print("\r  %d MB downloaded           " % (done >> 20), flush=True)
-    os.replace(tmp, dest)
+    for attempt in range(5):
+        have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        head = {"User-Agent": "Mozilla/5.0 (rayman3vita code builder)"}
+        if have:
+            head["Range"] = "bytes=%d-" % have
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=head), timeout=60) as r:
+                if r.status != 206:
+                    have = 0
+                total = have + int(r.headers.get("Content-Length") or 0)
+                last = 0.0
+                with open(tmp, "ab" if have else "wb") as f:
+                    while True:
+                        b = r.read(1 << 18)
+                        if not b:
+                            break
+                        f.write(b)
+                        have += len(b)
+                        if time.time() - last > 0.5:
+                            last = time.time()
+                            progress("%d of %d MB" % (have >> 20, total >> 20))
+            if have < total:
+                raise OSError("the connection closed early")
+            os.replace(tmp, dest)
+            progress("%d MB downloaded" % (have >> 20))
+            print(flush=True)
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and have:       # the partial file is no good
+                os.remove(tmp)
+            elif e.code in (403, 404):
+                raise
+            err = e
+        except OSError as e:
+            err = e
+        if attempt == 4:
+            raise err
+        time.sleep(2 + 3 * attempt)
 
 
-def keep_member(path):
-    """The parts of the Arm toolchain the build uses: the compiler, assembler and
-    linker, and the headers. Not the C libraries for the other ARM chips, nor the
-    documentation, which are most of its size."""
-    p = path.replace("\\", "/")
-    parts = p.split("/", 1)
-    rest = parts[1] if len(parts) > 1 else ""
-    if rest.startswith("share/") or rest.startswith("arm-none-eabi/include/c++/"):
-        return False                      # documentation, C++ headers
-    if rest.startswith("arm-none-eabi/lib/"):
-        return False                      # the C libraries, one per ARM variant
-    if rest.startswith("lib/gcc/arm-none-eabi/"):
-        # <ver>/ holds libgcc and start-up files for every ARM variant (not
-        # needed: the code file is linked by the VPK, not here) and the plugin
-        # headers; the compiler's own headers (include/) are needed
-        sub = rest.split("/", 4)
-        if len(sub) == 5 and (sub[4].startswith("plugin/") or sub[4].endswith((".a", ".o"))):
-            return False
-    return True
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
 
 
-def test_compile(cc, machine):
-    """Can this compiler build a small file with the flags the build uses?"""
-    d = os.path.join(cache_dir(), "test")
-    os.makedirs(d, exist_ok=True)
-    src = os.path.join(d, "t.c")
-    with open(src, "w") as f:
-        f.write("#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
-                "uint32_t t(const void *p, double x) { uint32_t v; memcpy(&v, p, 4); return v + (uint32_t)floor(x); }\n")
-    flags = list(CODE_FLAGS) + ([] if "vita" in machine else TARGET_FLAGS + ["-D__vita__"])
-    code, text = run([cc] + flags + ["-c", src, "-o", os.path.join(d, "t.o")])
-    return code == 0, text
+def needed(rel):
+    """The parts of the toolchain the build uses: the compiler, assembler and linker
+    with their headers. Not the documentation, C++, nor the C libraries for every
+    ARM chip, which are most of its size. rel: path inside the toolchain."""
+    if rel.startswith(("share/", "arm-none-eabi/include/c++/", "arm-none-eabi/lib/")):
+        return False
+    m = re.match(r"lib/gcc/arm-none-eabi/[^/]+/(.*)", rel)
+    return not (m and (m.group(1).startswith("plugin/") or m.group(1).endswith((".a", ".o"))))
 
 
-def unpack(arc, dest, every_file):
-    top = None
-    if arc.endswith(".zip"):
-        with zipfile.ZipFile(arc) as z:
-            for m in z.infolist():
-                if every_file or keep_member(m.filename):
-                    z.extract(m, dest)
-                    top = top or m.filename.replace("\\", "/").split("/")[0]
-    else:
-        with tarfile.open(arc, "r:*") as t:
-            members = [m for m in t.getmembers() if every_file or keep_member(m.name)]
-            kw = {"filter": "tar"} if sys.version_info >= (3, 12) else {}
-            t.extractall(dest, members=members, **kw)
-            top = members[0].name.split("/")[0] if members else None
-    if not top:
-        raise Stop("The toolchain archive was empty.")
-    return os.path.join(dest, top, "bin", "arm-none-eabi-gcc" + (".exe" if WINDOWS else ""))
+def unpack(arc, dest, everything):
+    """Unpacks the toolchain; returns the compiler's path inside dest. The archives
+    for Linux and macOS hold one folder with everything in it, the Windows ones
+    hold bin/, lib/ ... directly."""
+    is_zip = arc.endswith(".zip")
+    box = zipfile.ZipFile(arc) if is_zip else tarfile.open(arc, "r:*")
+    with box:
+        members = [((m.filename if is_zip else m.name).replace("\\", "/"), m)
+                   for m in (box.infolist() if is_zip else box.getmembers())]
+        cc = [n for n, _ in members if re.search(r"(^|/)bin/arm-none-eabi-gcc(\.exe)?$", n)]
+        if not cc:
+            raise Stop("The downloaded compiler package has no compiler in it.")
+        cc = min(cc, key=len)
+        top = cc[:cc.index("bin/")]
+        take = [m for n, m in members if everything or needed(n[len(top):])]
+        if is_zip:
+            for i, m in enumerate(take):
+                box.extract(m, dest)
+                if i % 100 == 0:
+                    progress("%d of %d files" % (i, len(take)))
+        else:
+            box.extractall(dest, members=take, **({"filter": "tar"} if sys.version_info >= (3, 12) else {}))
+    progress("%d files unpacked" % len(take))
+    print(flush=True)
+    return cc
 
 
 def install_toolchain():
-    host = ARM_HOSTS.get((platform.system(), platform.machine()))
+    system, cpu = platform.system(), platform.machine()
+    host = ARM_HOSTS.get((system, cpu)) or ARM_HOSTS.get((system, cpu.upper()))
     if not host:
-        raise Stop("No ready-made ARM compiler for this computer (%s %s). Install arm-none-eabi-gcc "
-                   "and run this again, or give its path with --cc." % (platform.system(), platform.machine()))
+        raise Stop("There is no ready-made ARM compiler for this computer (%s %s). Install arm-none-eabi-gcc and "
+                   "start this again." % (system, cpu))
+    if free_mb(base_dir()) < 3000:
+        raise Stop("There isn't enough free space: the ARM compiler needs about 3 GB on the drive of %s while it is "
+                   "being unpacked." % base_dir())
     name = "arm-gnu-toolchain-%s-%s-arm-none-eabi.%s" % (ARM_VERSION, host[0], host[1])
-    url = ARM_URL.format(v=ARM_VERSION, name=name)
-    dl = os.path.join(cache_dir(), "downloads")
+    dl = os.path.join(base_dir(), "downloads")
     os.makedirs(dl, exist_ok=True)
     arc = os.path.join(dl, name)
-    say("No ARM compiler on this computer: getting the Arm GNU Toolchain %s (once)." % ARM_VERSION)
-    say("  " + url)
-    if not os.path.exists(arc):
+    say("  Getting the ARM compiler (only the first time):")
+    for again in (False, True):
+        if not os.path.exists(arc):
+            err = None
+            for u in ARM_URLS:
+                url = u.format(v=ARM_VERSION, name=name)
+                say("  " + url)
+                try:
+                    download(url, arc)
+                    break
+                except Exception as e:
+                    err = e
+                    say("\n  that didn't work: %s" % e)
+            else:
+                hint = ""
+                if "CERTIFICATE_VERIFY_FAILED" in str(err) and system == "Darwin":
+                    hint = ("\nOn a Mac, run \"Install Certificates.command\" in the Python folder in Applications "
+                            "first.")
+                raise Stop("The ARM compiler couldn't be downloaded. Check the internet connection and start this "
+                           "again: it carries on where it stopped.%s\nOr download the file above in your browser, put "
+                           "it in %s and start this again." % (hint, dl))
+        got = sha256_of(arc)
+        if not host[2]:
+            say("  SHA-256 %s" % got)
+            break
+        if got == host[2]:
+            break
+        os.remove(arc)
+        if again:
+            raise Stop("The ARM compiler's download is damaged (twice). Try again later.")
+        say("  the download is damaged: getting it again")
+    say("  Unpacking it...")
+    for everything in (False, True):
+        remove_tree(toolchain_dir())
+        os.makedirs(toolchain_dir(), exist_ok=True)
         try:
-            download(url, arc)
-        except Exception as e:
-            raise Stop("The download failed (%s).\nCheck the internet connection, or download the file above "
-                       "yourself, put it in %s and run this again." % (e, dl))
-    # the checksum Arm publishes next to each package
-    try:
-        sha_file = arc + ".sha256asc"
-        if not os.path.exists(sha_file):
-            download(url + ".sha256asc", sha_file)
-        want = open(sha_file, encoding="ascii", errors="replace").read().split()[0].lower()
-        h = hashlib.sha256()
-        with open(arc, "rb") as f:
-            for b in iter(lambda: f.read(1 << 20), b""):
-                h.update(b)
-        if h.hexdigest() != want:
-            os.remove(arc)
-            os.remove(sha_file)
-            raise Stop("The downloaded toolchain is damaged (its checksum doesn't match): deleted it. "
-                       "Run this again to download it again.")
-        say("  checksum OK")
-    except Stop:
-        raise
-    except Exception as e:
-        say("  (couldn't check its checksum: %s)" % e)
-    dest = os.path.join(cache_dir(), "toolchain")
-    os.makedirs(dest, exist_ok=True)
-    say("  unpacking the parts the build needs...")
-    cc = unpack(arc, dest, False)
-    m = compiler_works(cc)
-    ok, text = test_compile(cc, m) if m else (False, "")
-    if not ok:
-        say("  that wasn't enough: unpacking all of it...")
-        cc = unpack(arc, dest, True)
+            rel = unpack(arc, toolchain_dir(), everything)
+        except (OSError, KeyError, tarfile.TarError, zipfile.BadZipFile) as e:
+            compiler_works.why = "unpacking: %s" % e
+            continue
+        cc = os.path.join(toolchain_dir(), *rel.split("/"))
         m = compiler_works(cc)
-        ok, text = test_compile(cc, m) if m else (False, "")
-        if not ok:
-            raise Stop("The downloaded compiler doesn't work (%s):\n%s" % (cc, text[-2000:]))
-    try:
-        os.remove(arc)  # unpacked: the archive isn't needed again
-    except OSError:
-        pass
-    return cc, m
+        if m:
+            with open(os.path.join(toolchain_dir(), "ready.txt"), "w", encoding="utf-8") as f:
+                f.write(rel)
+            remove_tree(dl)
+            return cc, m
+    raise Stop("The downloaded ARM compiler doesn't work on this computer. If an antivirus program is installed, "
+               "check that it didn't block or remove files in %s.\n%s" % (toolchain_dir(), compiler_works.why[-1500:]))
 
 
-# ---------------------------------------------------------------- the build
+# ------------------------------------------------------------------ the build
 
-def check_sources():
+def setup_root():
+    """The one-file version carries the builder's tools at its end: unpack them."""
+    global ROOT
+    if PACKED:
+        ROOT = os.path.join(base_dir(), "tools")
+        remove_tree(ROOT)
+        os.makedirs(ROOT, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(PACKED))) as z:
+            z.extractall(ROOT)
     need = ["tools/prepare_game.py", "tools/find_os_symbols.py", "tools/gekkorecomp/recomp.py",
             "tools/make_code_file.py", "config/GRHP41.toml",
             "runtime/include/gekko.h", "runtime/src/gc/xl_imports.txt", "runtime/src/gc/xl_module_abi.c"]
     missing = [n for n in need if not os.path.exists(os.path.join(ROOT, n))]
     if missing:
-        raise Stop("This folder is missing parts of the builder (%s). Unzip the whole download and run "
-                   "build_code.py from the unzipped folder." % ", ".join(missing))
+        raise Stop("Parts of the builder are missing (%s). Download it again." % ", ".join(missing))
+
+
+def in_root(*p):
+    return os.path.join(ROOT, *p)
 
 
 def gen_abi():
     """The version string the VPK checks: gekko.h's SHA-1 (16 digits) and the
     float setting, as CMakeLists.txt makes it."""
-    h = hashlib.sha1(open(os.path.join(ROOT, "runtime/include/gekko.h"), "rb").read()).hexdigest()
-    return h[:16] + "-ff"
+    with open(in_root("runtime", "include", "gekko.h"), "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()[:16] + "-ff"
+
+
+def memory_mb():
+    try:
+        if WINDOWS:
+            import ctypes
+
+            class Mem(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (n, ctypes.c_ulonglong) for n in ("total", "avail", "tpage", "apage", "tvirt", "avirt", "ext")]
+            m = Mem()
+            m.len = ctypes.sizeof(m)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return m.avail >> 20
+        with open("/proc/meminfo", encoding="ascii") as f:
+            return int(re.search(r"MemAvailable:\s+(\d+)", f.read()).group(1)) >> 10
+    except Exception:
+        return 8192
 
 
 def compile_all(cc, machine, gen, objs, jobs):
     srcs = sorted(os.path.join(gen, n) for n in os.listdir(gen) if n.endswith(".c"))
-    srcs.append(os.path.join(ROOT, "runtime", "src", "gc", "xl_module_abi.c"))
-    flags = list(CODE_FLAGS) + ['-DR3V_GEN_ABI="%s"' % gen_abi(),
-                                "-I" + os.path.join(ROOT, "runtime", "include"), "-I" + gen]
-    if "vita" not in machine:
-        flags = TARGET_FLAGS + flags + ["-D__vita__"]
+    srcs.append(in_root("runtime", "src", "gc", "xl_module_abi.c"))
+    native = in_root("runtime", "src", "game", "native_GRHP41.c")
+    if os.path.exists(native):
+        with open(os.path.join(gen, "recomp.h"), encoding="utf-8") as f:
+            if "nat_skin" in f.read():
+                srcs.append(native)
+    flags = compile_flags(machine) + ["-fno-diagnostics-show-caret", '-DR3V_GEN_ABI="%s"' % gen_abi(),
+                                      "-I" + in_root("runtime", "include"), "-I" + gen]
     os.makedirs(objs, exist_ok=True)
-    big_first = sorted(srcs, key=lambda s: -os.path.getsize(s))
-    out = {}
+    names = {s: os.path.splitext(os.path.basename(s))[0] + ".o" for s in srcs}
 
     def one(src):
-        obj = os.path.join(objs, os.path.splitext(os.path.basename(src))[0] + ".o")
-        code, text = run([cc] + flags + ["-c", src, "-o", obj])
-        return src, obj, code, text
+        for last in (False, True):           # once more: antivirus or a full memory can stop one
+            code, text = run([cc] + flags + ["-c", src, "-o", names[src]], cwd=objs)
+            if code == 0 or last:
+                return src, code, text
+            time.sleep(1)
 
     t0 = time.time()
     done = 0
+    progress("0 of %d files" % len(srcs))
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-        futs = [ex.submit(one, s) for s in big_first]
+        futs = [ex.submit(one, s) for s in sorted(srcs, key=lambda s: -os.path.getsize(s))]
         for f in concurrent.futures.as_completed(futs):
-            src, obj, code, text = f.result()
+            src, code, text = f.result()
             if code != 0:
                 for g in futs:
                     g.cancel()
-                raise Stop("Compiling %s failed:\n%s" % (os.path.basename(src), text[-3000:]))
-            out[src] = obj
+                raise Stop("Compiling %s failed:\n%s" % (os.path.basename(src), text[-1500:]))
             done += 1
-            el = time.time() - t0
-            left = el / done * (len(srcs) - done)
-            print("\r  %d of %d files, %d min %02d s left   " % (done, len(srcs), left // 60, left % 60),
-                  end="", flush=True)
-    say("\r  %d files compiled in %d min %02d s              " % (len(srcs), (time.time() - t0) // 60,
-                                                               (time.time() - t0) % 60))
-    return [out[s] for s in srcs]
+            left = (time.time() - t0) / done * (len(srcs) - done)
+            progress("%d of %d files, about %d min %02d s left" % (done, len(srcs), left // 60, left % 60))
+    took = time.time() - t0
+    progress("%d files compiled in %d min %02d s" % (len(srcs), took // 60, took % 60))
+    print(flush=True)
+    return [names[s] for s in srcs]
 
 
-def build(iso, out, cc_arg, jobs, work, keep):
-    if sys.version_info < (3, 11):
-        raise Stop("This needs Python 3.11 or newer (this is %s). Get it from https://www.python.org/downloads/"
-                   % platform.python_version())
-    check_sources()
-    if not os.path.isfile(iso):
-        raise Stop("Can't find the disc image %s" % iso)
-    work = work or os.path.join(cache_dir(), "work")
-    if os.path.isdir(work):
-        shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work, exist_ok=True)
+def put_result(src, out):
+    """Copies the result next to the disc image, or somewhere else that can be written."""
+    for p in [out, os.path.join(HERE, "r3v_code.bin"), os.path.join(os.path.expanduser("~"), "r3v_code.bin")]:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+            shutil.copyfile(src, p)
+            return p
+        except OSError as e:
+            say("  can't write %s (%s)" % (p, e.strerror or e))
+    raise Stop("r3v_code.bin couldn't be saved. Close the programs that use it and check the free space.")
+
+
+def build(iso, out, cc_arg, jobs, work, keep, test_disc):
     t_start = time.time()
-
-    say("== 1/5 The ARM compiler")
-    found = find_compiler(cc_arg)
-    if found:
-        ok, text = test_compile(*found)
-        if not ok:
-            raise Stop("The ARM compiler %s can't build for the Vita:\n%s\nGive another one with --cc, or "
-                       "remove it from the PATH so that this downloads one." % (found[0], text[-2000:]))
-    cc, machine = found if found else install_toolchain()
-    say("  %s (%s)" % (cc, machine))
-
-    say("== 2/5 Reading the game's code from the disc image")
-    code, text = run([sys.executable, os.path.join(ROOT, "tools", "prepare_game.py"), iso, work])
-    say("  " + "\n  ".join(l for l in text.strip().splitlines() if l.strip())[-2000:])
-    if code != 0:
-        raise Stop("The disc image can't be used (see above). It must be Rayman 3 PAL (GRHP41), "
-                   "a plain .iso dumped from your disc.")
-
-    say("== 3/5 Turning it into C (a few minutes)")
-    gen = os.path.join(work, "gen")
-    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "tools"))
-    code, text = run([sys.executable, "-m", "gekkorecomp.recomp", os.path.join(work, "main.dol"), gen,
-                      "--config", os.path.join(work, "game.toml"), "--quiet"], env=env)
-    if code != 0:
-        raise Stop("Generating the code failed:\n" + text[-3000:])
-
-    say("== 4/5 Compiling it for the Vita (the longest part)")
-    objs = compile_all(cc, machine, gen, os.path.join(work, "obj"), jobs)
-
-    say("== 5/5 Making r3v_code.bin")
-    elf = os.path.join(work, "r3v_code.elf")
-    rsp = os.path.join(work, "objects.rsp")   # Windows command lines are too short for all the files
-    with open(rsp, "w") as f:
-        f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs))
-    code, text = run([cc, "-r", "-nostdlib", "-o", elf, "@" + rsp])
-    if code != 0:
-        raise Stop("Linking failed:\n" + text[-3000:])
-    tmp_out = os.path.join(work, "r3v_code.bin")
-    code, text = run([sys.executable, os.path.join(ROOT, "tools", "make_code_file.py"), elf,
-                      os.path.join(ROOT, "runtime", "src", "gc", "xl_imports.txt"), tmp_out])
-    if code != 0:
-        raise Stop("Packing the code file failed:\n" + text[-3000:])
-    if text.strip():
-        say("  " + text.strip().splitlines()[-1])
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    shutil.copyfile(tmp_out, out)
-    if not keep:
-        shutil.rmtree(work, ignore_errors=True)
+    say("Disc image: %s" % iso)
     say()
-    say("Done in %d min: %s (%.1f MB)" % ((time.time() - t_start) // 60, out, os.path.getsize(out) / 1e6))
-    say("Copy it to ux0:data/r3vita/ on your Vita. It is made from your game: keep it to yourself.")
+    work = os.path.abspath(work) if work else os.path.join(base_dir(), "work")
+    remove_tree(work)
+    os.makedirs(work, exist_ok=True)
+    if free_mb(work) < 700:
+        raise Stop("There isn't enough free space: about 700 MB are needed on the drive of %s." % work)
+    setup_root()
+
+    say("Step 1 of 5: the ARM compiler")
+    cc, machine = find_compiler(cc_arg, test_disc) or install_toolchain()
+    say("  using %s" % cc)
+
+    say("Step 2 of 5: reading the game's code from the disc image")
+    code, text = run([sys.executable, in_root("tools", "prepare_game.py"), iso, work], cwd=ROOT)
+    if code != 0:
+        raise Stop("The disc image can't be read: it is damaged or incomplete.\n" + text[-1500:])
+    with open(os.path.join(work, "main.dol"), "rb") as f:
+        sha = hashlib.sha1(f.read()).hexdigest()
+    with open(in_root("config", GAME_ID + ".toml"), encoding="utf-8") as f:
+        if sha not in f.read() and not test_disc:
+            raise Stop("The game's program on this disc image isn't the original one (it is damaged, incomplete or "
+                       "modded). Use an unmodified copy of your disc. (main.dol %s)" % sha)
+    say("  OK")
+
+    say("Step 3 of 5: turning it into C (a minute or two)")
+    gen = os.path.join(work, "gen")
+    code, text = run([sys.executable, "-m", "gekkorecomp.recomp", os.path.join(work, "main.dol"), gen,
+                      "--config", os.path.join(work, "game.toml"), "--quiet"],
+                     env={"PYTHONPATH": in_root("tools")}, cwd=ROOT)
+    if code != 0:
+        raise Stop("Turning the game's code into C failed:\n" + text[-1500:])
+    say("  OK")
+
+    say("Step 4 of 5: compiling it for the Vita (the longest part: 3 to 15 minutes)")
+    jobs = jobs or max(1, min(os.cpu_count() or 2, memory_mb() // MB_PER_JOB))
+    objs = os.path.join(work, "obj")
+    names = compile_all(cc, machine, gen, objs, jobs)
+
+    say("Step 5 of 5: making r3v_code.bin")
+    with open(os.path.join(objs, "objects.rsp"), "w", encoding="utf-8") as f:   # too many for a Windows command line
+        f.write("\n".join(names))
+    code, text = run([cc, "-r", "-nostdlib", "-o", "r3v_code.elf", "@objects.rsp"], cwd=objs)
+    if code != 0:
+        raise Stop("Linking failed:\n" + text[-1500:])
+    made = os.path.join(work, "r3v_code.bin")
+    code, text = run([sys.executable, in_root("tools", "make_code_file.py"), os.path.join(objs, "r3v_code.elf"),
+                      in_root("runtime", "src", "gc", "xl_imports.txt"), made], cwd=ROOT)
+    if code != 0:
+        raise Stop("Packing the code file failed:\n" + text[-1500:])
+    out = put_result(made, out)
+    if not keep:
+        remove_tree(work)
+    took = time.time() - t_start
+    say()
+    say("DONE in %d min %02d s. Your file is here:" % (took // 60, took % 60))
+    say("  %s  (%.1f MB)" % (out, os.path.getsize(out) / 1e6))
+    say()
+    say("Now copy r3v_code.bin to  ux0:data/r3vita/  on your Vita (with VitaShell: USB or FTP),")
+    say("next to your disc image. It is made from your game: keep it to yourself.")
+    return out
+
+
+def save_log():
+    """After a failure: what was on screen, in a file that can be attached to an issue."""
+    home = os.path.expanduser("~")
+    text = "\n".join(LOG).replace(home, "~")          # not the player's name
+    for d in (HERE, home):
+        p = os.path.join(d, "Rayman3Vita_builder_log.txt")
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("%s, Python %s\n\n%s\n" % (platform.platform(), platform.python_version(), text))
+            return p
+        except OSError:
+            pass
+    return None
 
 
 def main():
-    args = sys.argv[1:]
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except Exception:
+            pass
     opts = {"--out": None, "--cc": None, "--jobs": None, "--work": None}
-    flags = {"--keep": False, "--no-pause": False}
+    flags = {"--keep": False, "--no-pause": False, "--check": False, "--clean": False, "--test-disc": False}
     iso = None
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in opts and i + 1 < len(args):
-            opts[a] = args[i + 1]
-            i += 2
-            continue
-        if a in flags:
+    args = sys.argv[1:]
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if a in opts and args:
+            opts[a] = args.pop(0)
+        elif a in flags:
             flags[a] = True
-        elif a in ("-h", "--help"):
-            say(__doc__)
-            return 0
-        elif a == "--check":          # the release check: every file the build needs is here
-            try:
-                check_sources()
-            except Stop as e:
-                say("STOPPED: %s" % e)
-                return 1
-            say("build_code.py: all the files it needs are here (version %s)" % gen_abi())
-            return 0
         elif iso is None:
             iso = a
-        i += 1
+    say("Rayman 3 Vita: game code file builder")
+    say()
     status = 0
+    out = None
     try:
-        if not iso:
-            raise Stop("Give the disc image: drag your Rayman 3 .iso onto build_code_windows.bat (Windows), "
-                       "or run: python3 build_code.py your.iso")
-        iso = os.path.abspath(iso)
-        out = opts["--out"] or os.path.join(os.path.dirname(iso), "r3v_code.bin")
-        jobs = int(opts["--jobs"]) if opts["--jobs"] else (os.cpu_count() or 2)
-        build(iso, out, opts["--cc"], max(1, jobs), opts["--work"], flags["--keep"])
+        if sys.version_info < (3, 11):
+            raise Stop("This needs Python 3.11 or newer, and this is Python %s.\nGet the newest one from "
+                       "https://www.python.org/downloads/ and start this again." % platform.python_version())
+        if flags["--clean"]:
+            say("Deleted %s" % base_dir() if remove_tree(base_dir()) else "Couldn't delete all of %s" % base_dir())
+        elif flags["--check"]:
+            setup_root()
+            say("all the files it needs are here (version %s)" % gen_abi())
+        else:
+            found = find_iso(iso)
+            out = build(found, opts["--out"] or os.path.join(os.path.dirname(found), "r3v_code.bin"), opts["--cc"],
+                        int(opts["--jobs"] or 0), opts["--work"], flags["--keep"], flags["--test-disc"])
     except Stop as e:
         say()
         say("STOPPED: %s" % e)
         status = 1
     except KeyboardInterrupt:
         say("\nStopped.")
+        status = 130
+    except Exception:
+        say()
+        say("STOPPED by a mistake in the builder itself:\n" + traceback.format_exc())
         status = 1
-    if WINDOWS and not flags["--no-pause"]:
-        try:
-            input("\nPress Enter to close this window.")
-        except EOFError:
-            pass
+    if status == 1:
+        log = save_log()
+        say()
+        if log:
+            say("What happened is saved in %s" % log)
+        say("If you need help, attach that file to an issue here (never your disc image or r3v_code.bin):")
+        say("  " + ISSUES)
+    if not flags["--no-pause"] and not flags["--check"] and sys.stdin and sys.stdin.isatty():
+        if WINDOWS and out and iso is None:              # started by a double-click: show the file
+            subprocess.Popen('explorer /select,"%s"' % out)
+        if WINDOWS or iso is None:
+            try:
+                input("\nPress Enter to close this window.")
+            except (EOFError, KeyboardInterrupt):
+                pass
     return status
 
+
+# The one-file version (tools/pack_code_builder.py) has the builder's tools here, as
+# a zip file in base64: the Python and C sources of the "tools", "config" and
+# "runtime" folders of https://github.com/MEGAgameBoy/Rayman-3-Vita. No game data.
+PACKED = ""
 
 if __name__ == "__main__":
     sys.exit(main())

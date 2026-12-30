@@ -1,0 +1,45 @@
+# Makes the one-file code builder and tests it on Windows, Linux and macOS with a
+# made-up disc image (tests/codebuilder): the real compiler download, the whole build.
+name: Code builder
+
+on:
+  push:
+    paths: ['build_code.py', 'tools/**', 'config/**', 'runtime/include/**', 'runtime/src/gc/xl_*',
+            'runtime/src/game/**', 'tests/codebuilder/**', '.github/workflows/code-builder.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/pack_code_builder.py Rayman3Vita_code_builder.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rayman3Vita_code_builder
+          path: Rayman3Vita_code_builder.py
+
+  test:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, python: '3.13' }
+          - { os: windows-latest, python: '3.11' }
+          - { os: ubuntu-latest, python: '3.11' }
+          - { os: macos-latest, python: '3.13' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: Rayman3Vita_code_builder
+      - name: Run it like a player would
+        run: python tests/codebuilder/test_builder.py Rayman3Vita_code_builder.py
