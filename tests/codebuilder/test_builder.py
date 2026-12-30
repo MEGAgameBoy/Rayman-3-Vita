@@ -65,6 +65,33 @@ def main():
     # 4. the right ID with another program is refused without the test switch
     code, text = run(folder, name, p, "--no-pause", *cc)
     assert code == 1 and "isn't the original one" in text
+    if not local:
+        # 5. a computer where Python can't check certificates: the system's own downloader is used
+        assert run(folder, name, "--clean", "--no-pause")[0] == 0
+        blind = os.path.join(folder, "blind.py")
+        with open(blind, "w", encoding="utf-8") as f:
+            f.write("import runpy, ssl, sys\n"
+                    "ssl.SSLContext.load_default_certs = lambda *a, **k: None\n"
+                    "ssl.SSLContext.set_default_verify_paths = lambda *a, **k: None\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        os.remove(made)
+        code, text = run(folder, "blind.py", os.path.join(folder, name), "--test-disc", "--no-pause")
+        assert code == 0 and "CERTIFICATE_VERIFY_FAILED" in text and "own download program" in text
+        assert open(made, "rb").read() == first
+        # each of those programs by itself, on a small file
+        sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
+        import build_code as b
+        url = b.ARM_URLS[0].format(v=b.ARM_VERSION, name="arm-gnu-toolchain-%s-x86_64-arm-none-eabi.tar.xz.sha256asc"
+                                   % b.ARM_VERSION)
+        small = os.path.join(folder, "it's small.txt")
+        cmds = b.system_downloaders(url, small)
+        assert len(cmds) == (2 if os.name == "nt" else 1)
+        for cmd in cmds:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            print(os.path.basename(cmd[0]), r.returncode, r.stdout, flush=True)
+            assert r.returncode == 0 and "arm-none-eabi" in open(small, encoding="utf-8").read()
+            os.remove(small)
     print("ALL OK: r3v_code.bin %d bytes, SHA-256 %s" % (len(first), hashlib.sha256(first).hexdigest()))
 
 

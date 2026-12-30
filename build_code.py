@@ -196,6 +196,10 @@ def isos_in(folder):
     return good, bad
 
 
+def looks_like_rayman(name, why):
+    return "ray" in name.lower() or "Rayman 3" in why
+
+
 def ask_for_iso():
     """A file window; without one (no tkinter, no display), a question in the terminal."""
     try:
@@ -249,9 +253,11 @@ def find_iso(arg):
         good, bad = isos_in(d)
         if good:
             return os.path.abspath(good[0])
+        # the reason for the files that could be meant; not a list of the player's other games
         for n, why in bad:
-            say("%s can't be used: %s" % (n, why))
-            say()
+            if looks_like_rayman(n, why):
+                say("%s can't be used: %s" % (n, why))
+                say()
     return os.path.abspath(ask_for_iso())
 
 
@@ -359,6 +365,56 @@ def download(url, dest):
         time.sleep(2 + 3 * attempt)
 
 
+def system_downloaders(url, dest):
+    """The computer's own download programs. They use the system's certificates: on Windows,
+    Python only sees the root certificates that Windows happens to have fetched already, and
+    on a Mac none until its "Install Certificates" has been run."""
+    cmds = []
+    if WINDOWS:
+        sysdir = os.path.join(os.environ.get("SystemRoot") or "C:\\Windows", "System32")
+        curl = os.path.join(sysdir, "curl.exe")
+        ps = os.path.join(sysdir, "WindowsPowerShell", "v1.0", "powershell.exe")
+        if os.path.exists(ps):
+            quoted = [s.replace("'", "''") for s in (url, dest)]
+            cmds.append([ps, "-NoProfile", "-NonInteractive", "-Command",
+                         "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+                         "[Net.ServicePointManager]::SecurityProtocol='Tls12'; "
+                         "Invoke-WebRequest -UseBasicParsing -Uri '%s' -OutFile '%s'" % tuple(quoted)])
+    else:
+        curl = shutil.which("curl") or ""
+    if os.path.exists(curl):
+        cmds.insert(0, [curl, "--fail", "--location", "--silent", "--show-error", "--retry", "4",
+                        "--connect-timeout", "30", "--output", dest, url])
+    return cmds
+
+
+def system_download(url, dest):
+    tmp = dest + ".sys"
+    why = "no other download program on this computer"
+    for cmd in system_downloaders(url, tmp):
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            while True:
+                try:
+                    text = p.communicate(timeout=0.5)[0].decode("utf-8", "replace").strip()
+                    break
+                except subprocess.TimeoutExpired:
+                    if os.path.exists(tmp):
+                        progress("%d MB" % (os.path.getsize(tmp) >> 20))
+        finally:
+            if p.poll() is None:
+                p.kill()
+        if p.returncode == 0 and os.path.exists(tmp):
+            os.replace(tmp, dest)
+            progress("%d MB downloaded" % (os.path.getsize(dest) >> 20))
+            print(flush=True)
+            return
+        why = "%s: %s" % (os.path.basename(cmd[0]), text[-300:])
+    raise OSError(why)
+
+
 def sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -420,7 +476,6 @@ def install_toolchain():
     say("  Getting the ARM compiler (only the first time):")
     for again in (False, True):
         if not os.path.exists(arc):
-            err = None
             for u in ARM_URLS:
                 url = u.format(v=ARM_VERSION, name=name)
                 say("  " + url)
@@ -428,16 +483,17 @@ def install_toolchain():
                     download(url, arc)
                     break
                 except Exception as e:
-                    err = e
-                    say("\n  that didn't work: %s" % e)
+                    say("  Python couldn't get it (%s)." % e)
+                say("  Trying with the computer's own download program...")
+                try:
+                    system_download(url, arc)
+                    break
+                except Exception as e:
+                    say("  that didn't work either (%s)." % e)
             else:
-                hint = ""
-                if "CERTIFICATE_VERIFY_FAILED" in str(err) and system == "Darwin":
-                    hint = ("\nOn a Mac, run \"Install Certificates.command\" in the Python folder in Applications "
-                            "first.")
-                raise Stop("The ARM compiler couldn't be downloaded. Check the internet connection and start this "
-                           "again: it carries on where it stopped.%s\nOr download the file above in your browser, put "
-                           "it in %s and start this again." % (hint, dl))
+                raise Stop("The ARM compiler couldn't be downloaded. Check the internet connection (and that no "
+                           "antivirus program blocks it) and start this again.\nOr download the file above in your "
+                           "browser, put it in this folder without unpacking it, and start this again:\n  %s" % dl)
         got = sha256_of(arc)
         if got == host[2]:
             break
