@@ -60,12 +60,16 @@ ROOT = HERE                # where the builder's tools are; the one-file version
 ARM_VERSION = "14.2.rel1"
 ARM_URLS = ["https://developer.arm.com/-/media/Files/downloads/gnu/{v}/binrel/{name}"]
 ARM_HOSTS = {  # (system, machine) -> package host part, archive type, SHA-256
-    ("Windows", "AMD64"): ("mingw-w64-x86_64", "zip", None),
-    ("Windows", "ARM64"): ("mingw-w64-x86_64", "zip", None),   # runs under Windows' emulation
+    ("Windows", "AMD64"): ("mingw-w64-x86_64", "zip",
+                           "f074615953f76036e9a51b87f6577fdb4ed8e77d3322a6f68214e92e7859888f"),
+    ("Windows", "ARM64"): ("mingw-w64-x86_64", "zip",
+                           "f074615953f76036e9a51b87f6577fdb4ed8e77d3322a6f68214e92e7859888f"),   # runs under Windows' emulation
     ("Windows", "x86"): ("mingw-w64-i686", "zip", None),
-    ("Linux", "x86_64"): ("x86_64", "tar.xz", None),
+    ("Linux", "x86_64"): ("x86_64", "tar.xz",
+                          "62a63b981fe391a9cbad7ef51b17e49aeaa3e7b0d029b36ca1e9c3b2a9b78823"),
     ("Linux", "aarch64"): ("aarch64", "tar.xz", None),
-    ("Darwin", "arm64"): ("darwin-arm64", "tar.xz", None),
+    ("Darwin", "arm64"): ("darwin-arm64", "tar.xz",
+                          "c7c78ffab9bebfce91d99d3c24da6bf4b81c01e16cf551eb2ff9f25b9e0a3818"),
     ("Darwin", "x86_64"): ("darwin-x86_64", "tar.xz", None),
 }
 

@@ -17,6 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/pack_code_builder.py Rayman3Vita_code_builder.py
+      - name: Compare the compiler checksums with Arm's
+        run: python3 tests/codebuilder/check_toolchains.py
       - uses: actions/upload-artifact@v4
         with:
           name: Rayman3Vita_code_builder
