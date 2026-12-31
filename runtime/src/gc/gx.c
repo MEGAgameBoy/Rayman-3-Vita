@@ -490,15 +490,14 @@ static struct {
         uint8_t light[8];
         float mat[4], amb[4];
     } cc[2][2];                          /* [channel][0 rgb, 1 alpha] */
-    float lcol[8][4], lpos[8][3];
-    int odd;                             /* attenuated lights or signed diffuse: only xf_vertex does them */
+    float lcol[8][4], lpos[8][3], ldir[8][4];
+    float latt[8][8];                    /* attenuation: by the angle (3 factors, 0), by the distance (3 factors, 0) */
     int ntg;
     struct { uint8_t proj, src, type; } tg[8];
 } X;
 
 static void xf_prepare(void) {
     int need = 0;
-    X.odd = 0;
     X.persp = s_xf[0x1026] == 0;
     for (int i = 0; i < 6; i++) X.p[i] = xf_f(0x1020 + (uint32_t)i);
     int ncol = (int)(s_xf[0x1009] & 3);
@@ -526,14 +525,17 @@ static void xf_prepare(void) {
                     static const uint32_t one[6] = { 0x3F800000u, 0, 0, 0x3F800000u, 0, 0 };
                     if ((ctl >> 9) & 1) for (int k = 0; k < 6; k++) if ((k % 3 ? s_xf[at + (uint32_t)k] & 0x7FFFFFFFu : s_xf[at + (uint32_t)k]) != one[k]) c->af = (uint8_t)((ctl >> 9) & 3);
                 }
-                if (c->af || (c->df == 1 && c->nl)) X.odd = 1;
             }
         }
     }
     for (int L = 0; L < 8; L++) if (lused & (1u << L)) {
         uint32_t lb = 0x600 + (uint32_t)L * 16, lc = s_xf[lb + 3];
         for (int k = 0; k < 4; k++) X.lcol[L][k] = (float)((lc >> (24 - 8 * k)) & 255) * (1.f / 255.f);
-        for (int k = 0; k < 3; k++) X.lpos[L][k] = xf_f(lb + 10 + (uint32_t)k);
+        for (int k = 0; k < 3; k++) {
+            X.lpos[L][k] = xf_f(lb + 10 + (uint32_t)k); X.ldir[L][k] = xf_f(lb + 13 + (uint32_t)k);
+            X.latt[L][k] = xf_f(lb + 4 + (uint32_t)k); X.latt[L][4 + k] = xf_f(lb + 7 + (uint32_t)k);
+        }
+        X.ldir[L][3] = X.latt[L][3] = X.latt[L][7] = 0;
     }
     int ntg = (int)(s_xf[0x103F] & 15);
     X.ntg = ntg > 8 ? 8 : ntg;
@@ -550,10 +552,10 @@ static void xf_prepare(void) {
 static float xf_light(int L, int df, int af, const float v[3], const float n[3]) {
     float l[3] = { X.lpos[L][0] - v[0], X.lpos[L][1] - v[1], X.lpos[L][2] - v[2] };
     float d2 = l[0] * l[0] + l[1] * l[1] + l[2] * l[2], dist = sqrtf(d2), at = 1.f;
-    uint32_t b = 0x600 + (uint32_t)L * 16;
+    const float *q = X.latt[L], *dir = X.ldir[L];
     #define DOT3(p, q) ((p)[0] * (q)[0] + (p)[1] * (q)[1] + (p)[2] * (q)[2])
     if (af) {
-        float dir[3] = { xf_f(b + 13), xf_f(b + 14), xf_f(b + 15) }, c, e;
+        float c, e;
         if (af == 1) {                                   /* specular: directions only */
             float pl = sqrtf(DOT3(X.lpos[L], X.lpos[L])), r = pl > 0 ? 1.f / pl : 0;
             for (int k = 0; k < 3; k++) l[k] = X.lpos[L][k] * r;
@@ -566,7 +568,7 @@ static float xf_light(int L, int df, int af, const float v[3], const float n[3])
             if (c < 0) c = 0;
             e = dist;
         }
-        float up = xf_f(b + 4) + xf_f(b + 5) * c + xf_f(b + 6) * c * c, dn = xf_f(b + 7) + xf_f(b + 8) * e + xf_f(b + 9) * e * e;
+        float up = q[0] + q[1] * c + q[2] * c * c, dn = q[4] + q[5] * e + q[6] * e * e;
         at = up <= 0 ? 0 : dn != 0 ? up / dn : 1.f;
     } else for (int k = 0; k < 3; k++) l[k] = dist > 0 ? l[k] / dist : 0;
     if (!df) return at;
@@ -1644,8 +1646,14 @@ static void efb_copy(uint32_t v) {
         uint32_t ar = s_bp[0x4F], gb = s_bp[0x50];
         uint32_t col = rgba(ar & 255, (gb >> 8) & 255, gb & 255, (ar >> 8) & 255);
         float z = (float)(s_bp[0x51] & 0xFFFFFF) / 16777215.f;
+        /* the clear follows the colour, alpha and depth write enables */
+        uint32_t mask = ((s_bp[0x41] >> 3) & 1 ? rgba(255, 255, 255, 0) : 0) | ((s_bp[0x41] >> 4) & 1 ? rgba(0, 0, 0, 255) : 0);
         for (int y = y0; y < y0 + h && y < EFB_H; y++)
-            for (int x = x0; x < x0 + w && x < EFB_W; x++) { s_efb[y * EFB_W + x] = col; s_zb[y * EFB_W + x] = z; }
+            for (int x = x0; x < x0 + w && x < EFB_W; x++) {
+                uint32_t *p = &s_efb[y * EFB_W + x];
+                *p = (*p & ~mask) | (col & mask);
+                if ((s_bp[0x40] >> 4) & 1) s_zb[y * EFB_W + x] = z;
+            }
     }
 }
 

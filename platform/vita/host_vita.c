@@ -25,6 +25,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 
 int gc_boot(const char *disc_path);
@@ -59,7 +60,9 @@ static void fb_flip(void) {
     s_fb_cur ^= 1;
 }
 
+static int s_frames;                                     /* presented so far (R3V_PAD_SCRIPT) */
 void host_present(const uint32_t *px, int w, int h, int stride) {
+    s_frames++;
     static int xmap[FB_W];
     static int last_w;
     int out_h = FB_H, out_w = FB_H * 4 / 3;            /* 725 */
@@ -129,7 +132,7 @@ int host_gl_init(void) {
 void host_gl_size(int *w, int *h) { *w = FB_W; *h = FB_H; }
 void host_gl_acquire(void) {}
 void host_gl_release(void) {}
-void host_gl_swap(void) { vglSwapBuffers(GL_FALSE); }
+void host_gl_swap(void) { vglSwapBuffers(GL_FALSE); s_frames++; }
 #else
 int host_gl_init(void) { return 0; }
 void host_gl_size(int *w, int *h) { *w = FB_W; *h = FB_H; }
@@ -197,6 +200,48 @@ static void show_messages(uint32_t bg) {
 static char s_ring[RING_N][200];
 static int s_ring_n, s_log_state = -1;      /* -1: not decided yet, 0: off, 1: on */
 int host_log_on(void) { return s_log_state != 0; }
+
+/* The file is written by a thread of its own: a write to the memory card takes 10 ms
+ * and more, and the performance lines every five seconds froze the game for 150 to 200 ms
+ * when the game's thread wrote them itself. */
+#define LOGQ (64u * 1024)
+static char s_logq[LOGQ];
+static uint32_t s_logq_head, s_logq_tail;    /* bytes put in, bytes written */
+static SceUID s_logq_lock = -1, s_logq_sema = -1, s_logq_file = -1;
+static void logq_flush(void) {               /* any thread */
+    if (s_logq_file < 0) return;
+    sceKernelLockMutex(s_logq_file, 1, NULL);
+    for (;;) {
+        uint32_t h = __atomic_load_n(&s_logq_head, __ATOMIC_ACQUIRE), t = s_logq_tail;
+        if (h == t || s_log_fd < 0) break;
+        uint32_t o = t % LOGQ, n = h - t;
+        if (n > LOGQ - o) n = LOGQ - o;
+        sceIoWrite(s_log_fd, s_logq + o, n);
+        __atomic_store_n(&s_logq_tail, t + n, __ATOMIC_RELEASE);
+    }
+    sceKernelUnlockMutex(s_logq_file, 1);
+}
+static int logq_entry(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    for (;;) { sceKernelWaitSema(s_logq_sema, 1, NULL); logq_flush(); }
+}
+static void logq_start(void) {
+    s_logq_lock = sceKernelCreateMutex("r3v_log", 0, 0, NULL);
+    s_logq_file = sceKernelCreateMutex("r3v_logfile", 0, 0, NULL);
+    s_logq_sema = sceKernelCreateSema("r3v_log", 0, 0, 1 << 20, NULL);
+    SceUID t = sceKernelCreateThread("r3v_log", logq_entry, 0x10000100 + 30, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (s_logq_lock < 0 || s_logq_file < 0 || s_logq_sema < 0 || t < 0 || sceKernelStartThread(t, 0, NULL) < 0) s_logq_lock = -1;
+}
+static void logq_put(const char *d, uint32_t n) {
+    if (s_logq_lock < 0) { sceIoWrite(s_log_fd, d, n); return; }
+    sceKernelLockMutex(s_logq_lock, 1, NULL);
+    if (s_logq_head + n - __atomic_load_n(&s_logq_tail, __ATOMIC_ACQUIRE) > LOGQ) logq_flush();     /* full */
+    for (uint32_t k = 0; k < n; k++) s_logq[(s_logq_head + k) % LOGQ] = d[k];
+    __atomic_store_n(&s_logq_head, s_logq_head + n, __ATOMIC_RELEASE);
+    sceKernelUnlockMutex(s_logq_lock, 1);
+    sceKernelSignalSema(s_logq_sema, 1);
+}
+
 static void log_open(int on) {
     s_log_state = on;
     if (!on || s_log_fd >= 0) return;
@@ -206,6 +251,7 @@ static void log_open(int on) {
         const char *l = s_ring[i % RING_N];
         sceIoWrite(s_log_fd, l, (SceSize)strlen(l));
     }
+    if (s_log_fd >= 0) logq_start();
 }
 static void log_write(const char *pre, const char *fmt, va_list ap) {
     char buf[512];
@@ -213,7 +259,7 @@ static void log_write(const char *pre, const char *fmt, va_list ap) {
     n += vsnprintf(buf + n, sizeof buf - (size_t)n, fmt, ap);
     if (n > (int)sizeof buf - 2) n = (int)sizeof buf - 2;
     buf[n++] = '\n';
-    if (s_log_fd >= 0) sceIoWrite(s_log_fd, buf, (SceSize)n);
+    if (s_log_fd >= 0) logq_put(buf, (uint32_t)n);
     {   char *r = s_ring[s_ring_n++ % RING_N];
         size_t m = (size_t)n < sizeof s_ring[0] - 1 ? (size_t)n : sizeof s_ring[0] - 2;
         memcpy(r, buf, m); if (r[m - 1] != '\n') r[m++] = '\n'; r[m] = 0; }
@@ -231,6 +277,7 @@ void host_fatal(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); log_write("FATAL: ", fmt, ap); va_end(ap);
     if (s_log_fd < 0) log_open(1);                      /* a fatal error is always written down */
     host_log("press START to exit");
+    logq_flush();
     show_messages(0xFF301010u);
     SceCtrlData pad;
     do { sceCtrlPeekBufferPositive(0, &pad, 1); sceKernelDelayThread(16000); } while (!(pad.buttons & SCE_CTRL_START));
@@ -753,6 +800,8 @@ static void map_stick(uint8_t vx, uint8_t vy, float gate, uint8_t *ox, uint8_t *
 void gx_gl_next_view(void);
 #endif
 
+#include "../pad_script.h"
+
 void host_poll_pad(int port, host_pad *o) {
     memset(o, 0, sizeof *o);
     o->stick_x = o->stick_y = o->c_x = o->c_y = 0x80;
@@ -775,6 +824,7 @@ void host_poll_pad(int port, host_pad *o) {
     if (b & SCE_CTRL_RIGHT) o->buttons |= PAD_RIGHT;
     map_stick(p.lx, p.ly, 0.79f, &o->stick_x, &o->stick_y);
     map_stick(p.rx, p.ry, 0.72f, &o->c_x, &o->c_y);
+    pad_script(s_frames, o);                /* (test runs) */
 }
 
 /* ------------------------------------------------------------- audio */
@@ -989,11 +1039,20 @@ void host_init(int argc, char **argv) {
     }
 }
 
-void host_shutdown(void) { if (s_log_fd >= 0) sceIoClose(s_log_fd); }
+void host_shutdown(void) { logq_flush(); if (s_log_fd >= 0) sceIoClose(s_log_fd); }
 
 int main(int argc, char **argv) {
     host_init(argc, argv);
     const char *disc = startup_checks();
+    if (getenv("R3V_GXREPLAY")) {           /* tests: draw a frame dump over and over */
+        void gx_replay(const char *); void gc_hw_init(void); void gx_init(void);
+        extern uint8_t *gk_mem;
+        setenv("R3V_GX_THREAD", "0", 1);
+        if (!gk_mem) gk_mem = (uint8_t *)memalign(64, 64 + 0x01800000 + 64) + 64;
+        memset(gk_mem - 64, 0, 64 + 0x01800000 + 64);
+        gc_hw_init(); gx_init();
+        for (;;) gx_replay(getenv("R3V_GXREPLAY"));
+    }
     if (!gc_boot(disc)) host_fatal("boot failed, see ux0:data/r3vita/log.txt");
     s_nmsg = 0;
     gc_run();

@@ -91,7 +91,9 @@ static void helpers_init(void) {
     for (int i = 0; i < VID_HELPERS; i++) {
         s_help[i].go = host_sema_create(0);
         s_help[i].done = host_sema_create(0);
-        if (!s_help[i].go || !s_help[i].done || !host_helper_create(helper_main, &s_help[i], 64 * 1024, 1 + i)) break;
+        /* core 2 has the least to do in a film; the first shares core 1 with the GX thread when
+         * the picture's own thread (below) is on the fourth core */
+        if (!s_help[i].go || !s_help[i].done || !host_helper_create(helper_main, &s_help[i], 64 * 1024, i || !host_core3_open() ? 2 : 1)) break;
         s_helpers++;
     }
     host_log("film conversion: %d helper thread%s", s_helpers, s_helpers == 1 ? "" : "s");
@@ -135,6 +137,121 @@ static int convert(CPU *restrict c, uint32_t ysrc, uint32_t dst, int32_t w, int3
     for (int i = 0; i < nh; i++) host_sema_wait(s_help[i].done);
     if (gk_irq_flag) gk_irq(c);
     return 1;
+}
+
+/* The conversion straight into a GL texture (gx_film_buffer in gx_gl.inc), by a thread
+ * of its own: the player goes on at once, the GX thread waits for the picture when it
+ * draws it, and the decoder before it makes another (film_wait; the player gives the
+ * buffer back to it). The module's tables are roundings of these products: */
+static inline int32_t film_ty(int32_t v) { return (v * 19071 + 745480) >> 12; }
+static inline int32_t film_rv(int32_t v) { return (v * 26149 - 3345025) >> 12; }
+static inline int32_t film_gv(int32_t v) { int32_t d = v - 128, m = ((d < 0 ? -d : d) * 1665 + 260) >> 9; return d < 0 ? m : -m; }
+static inline int32_t film_gu(int32_t v) { return (v * -6407 + 822144) >> 12; }
+static inline int32_t film_bu(int32_t v) { return (v * 16531 - 2114945) >> 11; }
+static inline uint32_t film_px(int32_t y, int32_t r, int32_t g, int32_t b) {
+    #define C(x) ((uint32_t)((x) < 254 ? 0 : (x) > 254 + 1023 ? 255 : ((x) - 254) >> 2))
+    return C(y + r) | C(y + g) << 8 | C(y + b) << 16 | 0xFF000000u;
+    #undef C
+}
+static int film_tables_ok(void) {                        /* the module's tables are the ones above */
+    static int ok = -1;
+    if (ok >= 0) return ok;
+    const uint8_t *tb = gk_mem + (VID_TABLES & 0x01FFFFFFu);
+    ok = 1;
+    for (int i = 0; i < 256; i++) {
+        #define S16(o) ((int32_t)(int16_t)((tb[(o)] << 8) | tb[(o) + 1]))
+        if (S16(2 * i) != film_ty(i) || S16(512 + 2 * i) != film_rv(i) || S16(1024 + 2 * i) != film_gv(i) ||
+            S16(1536 + 2 * i) != film_gu(i) || S16(2048 + 2 * i) != film_bu(i)) ok = 0;
+        #undef S16
+    }
+    for (int i = 0; i < 1536; i++) if (tb[2560 + i] != (film_px(i, 0, 0, 0) & 255)) ok = 0;
+    if (!ok) host_log("film: other colour tables than expected: the slower conversion is used");
+    return ok;
+}
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+static inline int16x8_t film_lin(uint8x8_t v, int16_t mul, int32_t add, int shift11) {       /* (v * mul + add) >> 12 (or 11) */
+    int16x8_t x = vreinterpretq_s16_u16(vmovl_u8(v)); int32x4_t a = vdupq_n_s32(add);
+    int32x4_t lo = vmlal_n_s16(a, vget_low_s16(x), mul), hi = vmlal_n_s16(a, vget_high_s16(x), mul);
+    return shift11 ? vcombine_s16(vshrn_n_s32(lo, 11), vshrn_n_s32(hi, 11)) : vcombine_s16(vshrn_n_s32(lo, 12), vshrn_n_s32(hi, 12));
+}
+#endif
+static void film_rows(const uint8_t *Y, const uint8_t *U, const uint8_t *V, int32_t w, int32_t h, uint32_t *out) {
+    for (int32_t y = 0; y < h; y += 2, Y += 2 * w, U += w / 2, V += w / 2, out += 2 * w) {
+        int32_t x = 0;
+#ifdef __ARM_NEON
+        const uint8x8_t ff = vdup_n_u8(255);
+        for (; x + 16 <= w; x += 16) {
+            uint8x8_t u = vld1_u8(U + x / 2), v = vld1_u8(V + x / 2);
+            __builtin_prefetch(Y + x + 128); __builtin_prefetch(Y + w + x + 128);
+            int16x8_t rv = film_lin(v, 26149, -3345025, 0), gu = film_lin(u, -6407, 822144, 0), bu = film_lin(u, 16531, -2114945, 1);
+            int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v)), vdupq_n_s16(128)), sg = vmvnq_s16(vshrq_n_s16(d, 15));
+            uint16x8_t m = vreinterpretq_u16_s16(vabsq_s16(d));
+            uint32x4_t k = vdupq_n_u32(260);
+            int16x8_t gm = vreinterpretq_s16_u16(vcombine_u16(vshrn_n_u32(vmlal_n_u16(k, vget_low_u16(m), 1665), 9), vshrn_n_u32(vmlal_n_u16(k, vget_high_u16(m), 1665), 9)));
+            int16x8_t gg = vaddq_s16(vsubq_s16(veorq_s16(gm, sg), sg), gu);      /* minus where v >= 128 */
+            int16x8x2_t R = vzipq_s16(rv, rv), G = vzipq_s16(gg, gg), B = vzipq_s16(bu, bu);
+            for (int r = 0; r < 2; r++) {
+                uint8x16_t yy = vld1q_u8(Y + (r ? w : 0) + x);
+                /* less 254: the clamp table's zero */
+                int16x8_t a = film_lin(vget_low_u8(yy), 19071, 745480 - (254 << 12), 0), b = film_lin(vget_high_u8(yy), 19071, 745480 - (254 << 12), 0);
+                uint8x8x4_t p;
+                p.val[3] = ff;
+                p.val[0] = vqshrun_n_s16(vaddq_s16(a, R.val[0]), 2); p.val[1] = vqshrun_n_s16(vaddq_s16(a, G.val[0]), 2); p.val[2] = vqshrun_n_s16(vaddq_s16(a, B.val[0]), 2);
+                uint8_t *o = (uint8_t *)(out + (r ? w : 0) + x);
+                vst4_u8(o, p);
+                p.val[0] = vqshrun_n_s16(vaddq_s16(b, R.val[1]), 2); p.val[1] = vqshrun_n_s16(vaddq_s16(b, G.val[1]), 2); p.val[2] = vqshrun_n_s16(vaddq_s16(b, B.val[1]), 2);
+                vst4_u8(o + 32, p);
+            }
+        }
+#endif
+        for (; x < w; x += 2) {
+            int32_t r = film_rv(V[x / 2]), g = film_gv(V[x / 2]) + film_gu(U[x / 2]), b = film_bu(U[x / 2]);
+            for (int k = 0; k < 4; k++) { int32_t o = (k >> 1) * w + x + (k & 1); out[o] = film_px(film_ty(Y[o]), r, g, b); }
+        }
+    }
+}
+
+uint32_t *gx_film_buffer(uint32_t dst, int w, int h, int *slot);
+void gx_film_done(int slot);
+extern uint32_t gc_vid_frames;
+extern uint64_t gc_vid_us;
+static struct { host_sema *go; const uint8_t *Y; int32_t w, h; uint32_t *out; int slot, busy, on; } s_film;
+static void film_make_picture(void) {
+    uint64_t t0 = host_time_us();
+    uint32_t n = (uint32_t)(s_film.w * s_film.h);
+    film_rows(s_film.Y, s_film.Y + n, s_film.Y + n + n / 4, s_film.w, s_film.h, s_film.out);
+#ifdef __arm__
+    __asm__ volatile("dsb");                             /* out of the write buffers, before the GPU reads it */
+#endif
+    gx_film_done(s_film.slot);
+    gc_vid_us += host_time_us() - t0;
+    __atomic_store_n(&s_film.busy, 0, __ATOMIC_RELEASE);
+}
+static void film_main(void *arg) { (void)arg; for (;;) { host_sema_wait(s_film.go); film_make_picture(); } }
+static void film_wait(void) { while (__atomic_load_n(&s_film.busy, __ATOMIC_ACQUIRE)) host_sleep_us(100); }
+static int film_convert(uint32_t ysrc, uint32_t dst, int32_t w, int32_t h) {
+#ifdef R3V_HAVE_GL
+    if (w <= 0 || h <= 0 || (w & 3) || (h & 3)) return 0;
+    uint32_t n = (uint32_t)w * (uint32_t)h;
+    if (!vid_ok(ysrc, n + n / 2) || !vid_ok(dst, n * 4) || !film_tables_ok()) return 0;
+    film_wait();
+    int slot; uint32_t *out = gx_film_buffer(dst, w, h, &slot);
+    if (!out) return 0;
+    if (!s_film.on) {
+        const char *e = getenv("R3V_VIDTHREADS");
+        s_film.on = -1;
+        if ((!e || atoi(e)) && (s_film.go = host_sema_create(0)) && host_helper_create(film_main, NULL, 64 * 1024, 1)) s_film.on = 1;
+        host_log("film: pictures go straight into textures%s", s_film.on > 0 ? ", from a thread of their own" : "");
+    }
+    s_film.Y = gk_mem + (ysrc & 0x3FFFFFFFu); s_film.w = w; s_film.h = h; s_film.out = out; s_film.slot = slot;
+    __atomic_store_n(&s_film.busy, 1, __ATOMIC_RELEASE);
+    if (s_film.on > 0) host_sema_post(s_film.go); else film_make_picture();
+    return 1;
+#else
+    (void)ysrc; (void)dst; (void)w; (void)h;
+    return 0;
+#endif
 }
 
 /* The decoder's motion compensation (0x801EF300/39C/538/6E4, called once per
@@ -670,11 +787,46 @@ static int decode_pb_body(CPU *restrict c, uint32_t seq, uint32_t out, uint32_t 
     return 1;
 }
 
+/* The whole picture on a thread of its own (on the fourth core when a plugin opens it).
+ * The player's decoder thread waits for it, but serves interrupts meanwhile, so the
+ * player's other threads (display, sound, disc) have the game's core to themselves: with
+ * the decoder on it they ran late, the film fell behind and the sound broke up. */
+static int decode_i(uint32_t state, uint32_t k, uint32_t out);
+static struct { host_sema *go; uint32_t a[4]; int kind, ok, done, on; } s_pic;
+static void pic_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        host_sema_wait(s_pic.go);
+        const uint32_t *a = s_pic.a;
+        s_pic.ok = s_pic.kind ? decode_i(a[0], a[1], a[2]) : decode_pb_body(NULL, a[0], a[1], a[2], a[3]);
+        __atomic_store_n(&s_pic.done, 1, __ATOMIC_RELEASE);
+    }
+}
+static int pic_run(CPU *restrict c, int kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    if (!s_pic.on) {
+        const char *e = getenv("R3V_VIDTHREADS");
+        if (s_helpers < 0) helpers_init();
+        s_pic.on = -1;
+        if ((!e || atoi(e)) && s_helpers == VID_HELPERS && (s_pic.go = host_sema_create(0)) &&
+            host_helper_create(pic_main, NULL, 128 * 1024, host_core3_open() ? 3 : 1)) s_pic.on = 1;
+        host_log("film: pictures decoded on %s", s_pic.on < 0 ? "the game's core" : host_core3_open() ? "the fourth core" : "core 1");
+    }
+    if (s_pic.on < 0 || !c) return kind ? decode_i(a0, a1, a2) : decode_pb_body(c, a0, a1, a2, a3);
+    s_pic.kind = kind; s_pic.a[0] = a0; s_pic.a[1] = a1; s_pic.a[2] = a2; s_pic.a[3] = a3;
+    __atomic_store_n(&s_pic.done, 0, __ATOMIC_RELEASE);
+    host_sema_post(s_pic.go);
+    while (!__atomic_load_n(&s_pic.done, __ATOMIC_ACQUIRE)) {
+        if (gk_irq_flag) gk_irq(c);
+        else host_sleep_us(50);
+    }
+    return s_pic.ok;
+}
+
 /* c: NULL to leave interrupts pending */
 static int decode_pb(CPU *restrict c, uint32_t seq, uint32_t out, uint32_t ref0, uint32_t ref1) {
     if (s_help_busy) return 0;
     s_help_busy = 1;
-    int ok = decode_pb_body(c, seq, out, ref0, ref1);
+    int ok = pic_run(c, 0, seq, out, ref0, ref1);
     s_help_busy = 0;
     return ok;
 }
@@ -745,6 +897,7 @@ void hle_vid_pb_pic(CPU *restrict c, gk_func orig) {
         was = (uint8_t *)malloc(VS_SIZE); memcpy(was, MC_PTR(state), VS_SIZE);
         old = (uint8_t *)malloc(VID_CHECK_SIZE); memcpy(old, MC_PTR(c->r[4]), VID_CHECK_SIZE);      /* a picture can refer to itself */
     }
+    film_wait();
     uint64_t t0 = host_time_us();
     int ok = decode_pb(was ? NULL : c, before.r[3], before.r[4], before.r[5], before.r[6]);
     uint64_t us = host_time_us() - t0;
@@ -758,8 +911,11 @@ void hle_vid_i_plane(CPU *restrict c, gk_func orig) {
     CPU before = *c;
     uint8_t *was = NULL; uint32_t state = c->r[3];
     if (vid_check() && vid_ok(state, VS_SIZE)) { was = (uint8_t *)malloc(VS_SIZE); memcpy(was, MC_PTR(state), VS_SIZE); }
+    film_wait();
     uint64_t t0 = host_time_us();
-    int ok = decode_i(before.r[3], before.r[4], before.r[5]);
+    int ok;
+    if (s_help_busy) ok = decode_i(before.r[3], before.r[4], before.r[5]);
+    else { s_help_busy = 1; ok = pic_run(was ? NULL : c, 1, before.r[3], before.r[4], before.r[5], 0); s_help_busy = 0; }
     uint64_t us = host_time_us() - t0;
     gc_viddec_us += us;
     if (!ok) { free(was); orig(c); return; }
@@ -806,9 +962,11 @@ void hle_vid_yuv2rgba(CPU *restrict c, gk_func orig) {
             return;
         }
     }
-    uint64_t t0 = host_time_us();
-    if (!convert(c, ysrc, dst, w, h)) { orig(c); return; }
-    gc_vid_us += host_time_us() - t0;
+    if (check || !film_convert(ysrc, dst, w, h)) {
+        uint64_t t0 = host_time_us();
+        if (!convert(c, ysrc, dst, w, h)) { orig(c); return; }
+        gc_vid_us += host_time_us() - t0;
+    }
     gc_vid_frames++;
     {   static int hs = -1; if (hs < 0) hs = getenv("R3V_VIDHASH") != NULL;     /* decoder checks: a hash per film frame */
         if (hs) { uint32_t hh = 2166136261u; const uint8_t *p = gk_mem + (ysrc & 0x3FFFFFFFu);

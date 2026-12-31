@@ -1730,3 +1730,40 @@ Floating-point values of the game could be lost the same way with any compiler, 
 oddities in movement may have had this cause too.
 
 `R3V_DISC_DELAY=ms` makes disc reads slow in the tests, as the Vita's memory card is.
+
+## Running the Vita build without a Vita (Vita3K)
+
+The release VPK runs in the Vita3K emulator on a PC, with a software Vulkan driver too: the
+real program, VitaSDK's C library, vitaGL and the shader compiler (each user's own
+`libshacccg.suprx` in `ur0:data/`), the translated code and the code file. It showed in minutes
+what desktop builds had hidden. Its timing says nothing about a Vita. What helps:
+
+- `R3V_CORE3=0` in `config.txt` (the fourth core and its plugin don't exist there).
+- `R3V_PAD_SCRIPT=@ux0:data/r3vita/pad.txt`: buttons from a file, as in the headless build.
+- `R3V_GXREPLAY=ux0:data/r3vita/frame.gxd`: draws one frame dump over and over
+  (`R3V_DUMP_FRAME=n` makes one), to compare the same frame with the desktop.
+- `R3V_VCHECK=1` with it: every vertex of the fast path against the reference.
+- `R3V_GOTO=frame:Level[,frame:Level]` (every build): asks the engine for another level.
+
+Three differences between the desktop and the Vita came out of it:
+
+- **No shadows on the Vita.** vitaGL's `glClear` ignores `glColorMask`, so the clear of the
+  colour after each frame also wiped the alpha the game counts shadows with. The counter
+  is now in the stencil buffer (`shadow_op` in `gx_gl.inc`): the shadow volumes run without a pixel
+  shader, and the 8 passes over the screen that stood for the AND are gone. They had covered the whole
+  picture, not only the shadows, and took the GPU's time: the game waited 11% of the time for it
+  on average, up to 59%, against 0% before them.
+- **Second layers with holes or missing** (the label of the detergent cans). A surface drawn twice needs
+  the same depth to the last bit both times. Lights with attenuation had been sent to the reference vertex
+  code, whose positions differ in the last bits. The fast path does them now, and every vertex path computes
+  positions with the same operations.
+- **Films at two thirds of their speed, and broken sound.** The decoder was no longer what held them
+  back. The player shows every picture for two fields and waits for each to be drawn; the first of the
+  two took 30 ms (convert to 4x4 tiles, untile, copy to a texture). The conversion now writes into the GL texture
+  itself, from its own thread (`film_convert`, `gx_film_buffer`), and pictures are decoded on
+  the fourth core while the player's other threads run. The colour tables of the module are roundings of
+  simple products, checked against them at the start. 1494 pictures of the first film are the same as before.
+
+The log's own writes to the memory card froze the game for 150 to 200 ms every five seconds with
+`R3V_LOG=1`; they come from a thread now.
+

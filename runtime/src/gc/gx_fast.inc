@@ -198,35 +198,27 @@ static void vfast_run(const uint8_t *data, int i0, int i1, uint8_t *out) {
             cur_pm = pm;
             for (int k = 0; k < 12; k++) m[k] = xf_f((uint32_t)pm * 4 + (uint32_t)k);
             if (P->need_nrm) for (int k = 0; k < 9; k++) nm[k] = xf_f(0x400u + (uint32_t)(pm & 31) * 3 + (uint32_t)k);
-            if (direct) {
-                vfast_clip_matrix(m, cm);
+            vfast_clip_matrix(m, cm);
 #ifdef __ARM_NEON
-                c0 = vld1q_f32(cm[0]); c1 = vld1q_f32(cm[1]); c2 = vld1q_f32(cm[2]); c3 = vld1q_f32(cm[3]);
+            c0 = vld1q_f32(cm[0]); c1 = vld1q_f32(cm[1]); c2 = vld1q_f32(cm[2]); c3 = vld1q_f32(cm[3]);
 #endif
-            }
         }
         float pos[3] = { 0, 0, 0 };
         if (P->pos.mode) vattr_read(&P->pos, vattr_ptr(&P->pos, p), pos);
         float px = pos[0], py = pos[1], pz = pos[2];
         float *f = (float *)out;
         float vx = 0, vy = 0, vz = 0;
-        if (direct) {
+        /* always by the combined matrix: a surface drawn in two passes, one lit and one
+         * not, must get the same depth to the last bit, or parts of the second are lost */
 #ifdef __ARM_NEON
-            vst1q_f32(f, vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(c3, c0, px), c1, py), c2, pz));
+        vst1q_f32(f, vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(c3, c0, px), c1, py), c2, pz));
 #else
-            for (int k = 0; k < 4; k++) f[k] = cm[0][k] * px + cm[1][k] * py + cm[2][k] * pz + cm[3][k];
+        for (int k = 0; k < 4; k++) f[k] = cm[0][k] * px + cm[1][k] * py + cm[2][k] * pz + cm[3][k];
 #endif
-        } else {
+        if (!direct) {
             vx = m[0] * px + m[1] * py + m[2] * pz + m[3];
             vy = m[4] * px + m[5] * py + m[6] * pz + m[7];
             vz = m[8] * px + m[9] * py + m[10] * pz + m[11];
-            float x, y, z, w;
-            if (P->persp) { x = X.p[0] * vx + X.p[1] * vz; y = X.p[2] * vy + X.p[3] * vz; z = X.p[4] * vz + X.p[5]; w = -vz; }
-            else { x = X.p[0] * vx + X.p[1]; y = X.p[2] * vy + X.p[3]; z = X.p[4] * vz + X.p[5]; w = 1.f; }
-            f[0] = x * P->ax + w * P->bx;
-            f[1] = y * P->ay + w * P->by;
-            f[2] = z * P->az + w * P->bz;
-            f[3] = w;
         }
         /* normal: raw (texgen source) and in view space (lighting) */
         float nr[3] = { 0, 0, 1 }, n0 = 0, n1 = 0, n2 = 1;
@@ -261,16 +253,11 @@ static void vfast_run(const uint8_t *data, int i0, int i1, uint8_t *out) {
                 float lit[4] = { amb[0], amb[1], amb[2], amb[3] };
                 for (int li = 0; li < c->nl; li++) {
                     int L = c->light[li];
-                    float d = 1.f;
-                    if (c->df) {
-                        float l0 = X.lpos[L][0] - vx, l1 = X.lpos[L][1] - vy, l2 = X.lpos[L][2] - vz;
-                        float ll2 = l0 * l0 + l1 * l1 + l2 * l2;
-                        d = ll2 > 0 ? (l0 * n0 + l1 * n1 + l2 * n2) / sqrtf(ll2) : 0;
-                        if (d < 0) d = 0;
-                    }
+                    const float v3[3] = { vx, vy, vz }, n3[3] = { n0, n1, n2 };
+                    float d = xf_light(L, c->df, c->af, v3, n3);
                     for (int k = k0; k < k1; k++) lit[k] += X.lcol[L][k] * d;
                 }
-                for (int k = k0; k < k1; k++) co[k] = col8(mat[k] * (lit[k] > 1 ? 1 : lit[k]));
+                for (int k = k0; k < k1; k++) co[k] = col8(mat[k] * (lit[k] > 1 ? 1 : lit[k] < 0 ? 0 : lit[k]));
             }
         }
         /* texture coordinates */
@@ -439,6 +426,30 @@ static inline float32x2_t vn_hadd2(float32x4_t a, float32x4_t b) {
     return vpadd_f32(vpadd_f32(vget_low_f32(a), vget_high_f32(a)), vpadd_f32(vget_low_f32(b), vget_high_f32(b)));
 }
 
+/* the diffuse term d times the light's attenuation (xf_light in gx.c, on lanes) */
+static float32x2_t vn_attenuation(const __typeof__(X.cc[0][0]) *c, int L, float32x2_t s, float32x4_t l, float32x4_t v, float32x4_t n, float32x2_t d) {
+    if (c->af == 1) {                                    /* specular: rare */
+        float v4[4], n4[4];
+        vst1q_f32(v4, v); vst1q_f32(n4, n);
+        return vdup_n_f32(xf_light(L, c->df, c->af, v4, n4));
+    }
+    const float32x2_t zero = vdup_n_f32(0.f);
+    float32x2_t d2 = vdup_lane_f32(s, 0), rs = vn_rsqrt(vmax_f32(d2, vdup_n_f32(1e-30f)));
+    float32x4_t w = vmulq_f32(l, vld1q_f32(X.ldir[L]));
+    float32x2_t a = vmax_f32(vmul_f32(vn_hadd2(w, w), rs), zero), e = vmul_f32(d2, rs);       /* angle, distance */
+    float32x2_t x = vset_lane_f32(vget_lane_f32(e, 0), a, 1);
+    const float *q = X.latt[L];
+    float32x4x2_t k = vtrnq_f32(vld1q_f32(q), vld1q_f32(q + 4));     /* (q0,q4,q2,q6) (q1,q5,0,0) */
+    /* (up, down) = q0 + x (q1 + x q2) */
+    float32x2_t ud = vmla_f32(vget_low_f32(k.val[0]), x, vmla_f32(vget_low_f32(k.val[1]), x, vget_high_f32(k.val[0])));
+    float32x2_t up = vdup_lane_f32(ud, 0), dn = vdup_lane_f32(ud, 1), r = vrecpe_f32(dn);
+    r = vmul_f32(r, vrecps_f32(dn, r));
+    r = vmul_f32(r, vrecps_f32(dn, r));
+    float32x2_t at = vbsl_f32(vceq_f32(dn, zero), vdup_n_f32(1.f), vmul_f32(up, r));
+    at = vbsl_f32(vcgt_f32(up, zero), at, zero);
+    return c->df ? vmul_f32(d, at) : at;
+}
+
 /* one colour component group (rgb or alpha) of a lit channel */
 static inline __attribute__((always_inline)) float32x4_t vn_light(const __typeof__(X.cc[0][0]) *c, float32x4_t vcf, float32x4_t v, float32x4_t n,
                                    const float32x4_t *lp, const float32x4_t *lc) {
@@ -448,12 +459,12 @@ static inline __attribute__((always_inline)) float32x4_t vn_light(const __typeof
     const float32x2_t tiny = vdup_n_f32(1e-30f), zero = vdup_n_f32(0.f);
     for (int li = 0; li < c->nl; li++) {
         int L = c->light[li];
-        if (!c->df) { lit = vaddq_f32(lit, lc[L]); continue; }
+        if (!c->df && !c->af) { lit = vaddq_f32(lit, lc[L]); continue; }
         float32x4_t l = vsubq_f32(lp[L], v);                /* lane 3: 0 - 0 */
         float32x2_t s = vn_hadd2(vmulq_f32(l, l), vmulq_f32(l, n));   /* (|l|^2, l.n) */
         float32x2_t d = vmul_f32(vdup_lane_f32(s, 1), vn_rsqrt(vmax_f32(vdup_lane_f32(s, 0), tiny)));
-        if (c->df == 1) d = vabs_f32(d);
-        d = vmax_f32(d, zero);
+        if (c->df == 2) d = vmax_f32(d, zero);
+        if (c->af) d = vn_attenuation(c, L, s, l, v, n, d);
         lit = vmlaq_lane_f32(lit, lc[L], d, 0);
     }
     return vmulq_f32(mat, vminq_f32(lit, vdupq_n_f32(1.f)));
@@ -927,11 +938,6 @@ static int vfast_draw(int prim, int vat, const uint8_t *data, int count) {
     int ntex = gl_batch_for(count, ntri);
     uint64_t t0 = host_time_us();
     xf_prepare();
-    if (X.odd) {
-        static int said;
-        if (!said++) host_log("GL: attenuated or signed lights: the general vertex path does them");
-        return 0;
-    }
     vplan_make(vat, ntex);
     if (s_vp.vsize != vertex_size(vat)) {
         static int warned;

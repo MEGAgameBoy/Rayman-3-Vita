@@ -22,8 +22,8 @@
 
 #define GLC_INLINE inline __attribute__((always_inline))
 
-#ifndef GL_DEPTH_COMPONENT24_OES
-#define GL_DEPTH_COMPONENT24_OES 0x81A6
+#ifndef GL_DEPTH24_STENCIL8_OES
+#define GL_DEPTH24_STENCIL8_OES 0x88F0
 #endif
 
 
@@ -203,12 +203,45 @@ static int efb_has_alpha(void) { return (s_bp[0x43] & 7) == 1; }   /* RGBA6_Z24 
  * where a surface is inside a volume and 0 elsewhere; and a last one darkens the
  * picture by that alpha. (Without the constant and the AND, the last quad halved
  * the brightness of everything, and no shadow showed.) The hardware's alpha has 6
- * bits: 127 is 31 steps, and one front face makes it 32. */
+ * bits: 127 is 31 steps, and one front face makes it 32.
+ *
+ * Here the stencil buffer counts those steps: a constant alpha is a stencil value, the
+ * volumes only change the stencil (no pixel is shaded, which is what counts on the
+ * Vita's GPU), the AND is a comparison with 32 when the last quad is drawn, and that
+ * quad only touches the pixels in shadow. */
+enum { SH_NONE, SH_CONST, SH_COUNT, SH_AND, SH_DARKEN };
+static int s_sh_anded;                                   /* the AND was made since the last alpha written */
 static int dst_alpha_const(void) {                       /* the constant that replaces the alpha written, or -1 */
     return efb_has_alpha() && ((s_bp[0x41] >> 4) & 1) && ((s_bp[0x42] >> 8) & 1) ? (int)(s_bp[0x42] & 0xFC) : -1;
 }
-static int alpha_and_op(void) {                          /* an AND of the EFB's alpha only */
-    return (s_bp[0x41] & 0xF01Bu) == 0x1012u && efb_has_alpha() && dst_alpha_const() < 0;
+/* the alpha of a one-stage TEV that only passes a register or a constant on, or -1 */
+static int tev_reg_alpha(void) {
+    uint32_t e = s_bp[0xC1];
+    if ((s_bp[0x00] >> 10) & 15) return -1;
+    if (((e >> 7) & 7) != 7 || ((e >> 16) & 0xF) != 8 || ((e >> 20) & 3)) return -1;    /* c = 0: a + d; clamped, no bias or scale */
+    int a = (int)((e >> 13) & 7), d = (int)((e >> 4) & 7), v = 0;
+    for (int k = 0; k < 2; k++) {
+        int x = k ? d : a;
+        if (x < 4) v += s_tevreg_init[x].a;
+        else if (x != 7) return -1;
+    }
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+static int shadow_op(void) {
+    uint32_t cm = s_bp[0x41];
+    int blend = cm & 1, cupd = (int)((cm >> 3) & 1), aupd = (int)((cm >> 4) & 1), srcf = (int)((cm >> 8) & 7), dstf = (int)((cm >> 5) & 7);
+    if (!efb_has_alpha()) return SH_NONE;
+    if (dst_alpha_const() >= 0) return SH_CONST;
+    if ((cm & 0xF01Bu) == 0x1012u) return SH_AND;
+    if (blend && !cupd && aupd && srcf == 1 && dstf == 1 && tev_reg_alpha() == 4) return SH_COUNT;
+    if (s_sh_anded && blend && !aupd && srcf == 6 && dstf == 7 && !((cm >> 11) & 1)) return SH_DARKEN;
+    return SH_NONE;
+}
+/* the shader's alpha is a uniform: the constant to write, or the shadows' darkness */
+static int shadow_alpha(void) {
+    int op = shadow_op(), cupd = (int)((s_bp[0x41] >> 3) & 1);
+    if (op == SH_DARKEN) return 128;
+    return op == SH_CONST && !((s_bp[0x41] & 1) && cupd) ? dst_alpha_const() : -1;
 }
 
 /* everything the generated shader depends on (not the colour values) */
@@ -227,7 +260,7 @@ static int tev_key(uint32_t *k) {
     for (int i = 0; i < 8; i++) sw |= (s_bp[0xF6 + i] & 15) << (4 * i);
     k[n++] = sw;
     k[n++] = (s_bp[0xF3] >> 16) & 0xFF;                  /* alpha compare functions + logic */
-    k[n++] = ((s_bp[0xF1] >> 20) & 15) | (dst_alpha_const() >= 0 || alpha_and_op() ? 16u : 0);   /* fog: projection + function; constant alpha */
+    k[n++] = ((s_bp[0xF1] >> 20) & 15) | (shadow_alpha() >= 0 ? 16u : 0);   /* fog: projection + function; constant alpha */
     k[n++] = (uint32_t)s_gl_xf;
     k[n++] = (uint32_t)s_gl_view;
     k[n++] = (uint32_t)s_xf_stage | (uint32_t)s_xf_fix << 8;
@@ -486,7 +519,7 @@ static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
     }
     for (int m = 0; m < 8; m++) if (maps & (1 << m)) sb_add(fs, "uniform sampler2D u_s%d;\n", m);
     sb_add(fs, "uniform vec4 u_reg[4];\nuniform vec4 u_k[4];\nuniform vec2 u_aref;\nuniform vec4 u_fog;\nuniform vec3 u_fogcol;\n");
-    if (dst_alpha_const() >= 0 || alpha_and_op()) sb_add(fs, "uniform float u_dsta;\n");
+    if (shadow_alpha() >= 0) sb_add(fs, "uniform float u_dsta;\n");
     sb_add(fs, "void main() {\n  vec4 rP = u_reg[0], r0 = u_reg[1], r1 = u_reg[2], r2 = u_reg[3];\n"
                "  vec4 t = vec4(1.0), ras = vec4(0.0);\n  vec3 ca, cb, cc, cd, cr;\n  float aa, ab, ac, ad, ar;\n");
     for (int s = 0; s < nst; s++) {
@@ -593,7 +626,7 @@ static void gen_tev(sbuf *vs, sbuf *fs, int *ntex_out) {
         else if (fsel == 7) sb_add(fs, "  fog = exp2(-8.0 * (1.0 - fog) * (1.0 - fog));\n");
         sb_add(fs, "  outc.rgb = mix(outc.rgb, u_fogcol, fog);\n");
     }
-    if (dst_alpha_const() >= 0 || alpha_and_op()) sb_add(fs, "  outc.a = u_dsta;\n");
+    if (shadow_alpha() >= 0) sb_add(fs, "  outc.a = u_dsta;\n");
     sb_add(fs, "  gl_FragColor = outc;\n}\n");
 }
 
@@ -688,6 +721,75 @@ static void gl_run_copies(int why);
 static void gl_copies_for_map(int m);
 static void gl_copies_before_draw(void);
 
+/* Film pictures. The film player converts each picture to an RGBA8 texture in main
+ * memory, 4x4 tiles, and draws it. Untiling that and handing it to GL took 20 ms per
+ * picture on the Vita, while the player waited. hle_vid.c converts straight into these
+ * textures instead (gx_film_buffer), from its own thread; they stand in for the game's
+ * texture at that address as long as the memory there isn't written. */
+#define FILM_SLOTS 4
+static struct { GLuint tex; uint32_t *px; uint32_t addr, sig; int ready; uint32_t gen, shown; uint16_t wrap; } s_film[FILM_SLOTS];
+static int s_film_w, s_film_h, s_film_made, s_film_want, s_film_next;
+static uint32_t film_sig(uint32_t addr, uint32_t n) {
+    const uint32_t *q = (const uint32_t *)(gk_mem + (addr & 0x01FFFFFF));
+    uint32_t sum = 0;
+    for (uint32_t k = 0; k < n / 4; k += 1 + n / 256) sum = sum * 31 + q[k];
+    return sum;
+}
+/* game thread: where to put the w x h picture meant for the texture at dst (RGBA bytes,
+ * w pixels per row), or NULL: as the original does it */
+uint32_t *gx_film_buffer(uint32_t dst, int w, int h, int *slot) {
+    if (!s_gl || w < 16 || h < 16 || (w & 7) || w > 1024 || h > 1024) return NULL;
+    if (!__atomic_load_n(&s_film_made, __ATOMIC_ACQUIRE)) { __atomic_store_n(&s_film_want, w << 16 | h, __ATOMIC_RELEASE); return NULL; }
+    if (s_film_w != w || s_film_h != h) return NULL;
+    int i = s_film_next; s_film_next = (i + 1) % FILM_SLOTS;
+    dst &= 0x01FFFFFF;
+    __atomic_store_n(&s_film[i].addr, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_film[i].ready, 0, __ATOMIC_RELEASE);
+    for (int k = 0; k < FILM_SLOTS; k++) if (s_film[k].addr == dst) __atomic_store_n(&s_film[k].addr, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+    s_film[i].sig = film_sig(dst, (uint32_t)(w * h * 4));
+    __atomic_store_n(&s_film[i].addr, dst, __ATOMIC_RELEASE);
+    *slot = i;
+    return s_film[i].px;
+}
+void gx_film_done(int slot) { s_film[slot].gen++; __atomic_store_n(&s_film[slot].ready, 1, __ATOMIC_RELEASE); }
+/* GX thread */
+static void film_make(void) {
+    int want = __atomic_load_n(&s_film_want, __ATOMIC_ACQUIRE), w = want >> 16, h = want & 0xFFFF;
+    gls_reset();
+    for (int i = 0; i < FILM_SLOTS; i++) {
+        glGenTextures(1, &s_film[i].tex);
+        glBindTexture(GL_TEXTURE_2D, s_film[i].tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+#ifdef __vita__
+        s_film[i].px = (uint32_t *)vglGetTexDataPointer(GL_TEXTURE_2D);
+#else
+        s_film[i].px = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
+#endif
+        s_film[i].addr = 0xFFFFFFFFu; s_film[i].wrap = 0xFFFF;
+        if (!s_film[i].px) { s_film_want = -1; return; }
+    }
+    s_film_w = w; s_film_h = h;
+    __atomic_store_n(&s_film_made, 1, __ATOMIC_RELEASE);
+}
+static GLuint film_texture(uint32_t addr, uint32_t w, uint32_t h, uint16_t **wrap) {
+    if (!s_film_made) { if (s_film_want > 0) film_make(); return 0; }
+    if ((int)w != s_film_w || (int)h != s_film_h) return 0;
+    for (int i = 0; i < FILM_SLOTS; i++) if (__atomic_load_n(&s_film[i].addr, __ATOMIC_ACQUIRE) == addr) {
+        for (int k = 0; !__atomic_load_n(&s_film[i].ready, __ATOMIC_ACQUIRE); k++) { if (k > 2000) return 0; host_sleep_us(100); }
+        if (film_sig(addr, w * h * 4) != s_film[i].sig) return 0;       /* something else is there now */
+#ifndef __vita__
+        if (s_film[i].shown != s_film[i].gen) {
+            s_film[i].shown = s_film[i].gen;
+            gls_reset(); glBindTexture(GL_TEXTURE_2D, s_film[i].tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, s_film[i].px);
+        }
+#endif
+        *wrap = &s_film[i].wrap;
+        return s_film[i].tex;
+    }
+    return 0;
+}
+
 static GLuint gl_texture_for(int map, int *w, int *h, uint16_t **wrap) {
     static const uint8_t img0[8] = { 0x88, 0x89, 0x8A, 0x8B, 0xA8, 0xA9, 0xAA, 0xAB };
     static const uint8_t img3[8] = { 0x94, 0x95, 0x96, 0x97, 0xB4, 0xB5, 0xB6, 0xB7 };
@@ -700,6 +802,10 @@ static GLuint gl_texture_for(int map, int *w, int *h, uint16_t **wrap) {
             *wrap = &s_efbtex[i].wrap;
             return s_efbtex[i].tex;
         }
+    if (((i0 >> 20) & 0xF) == 6 && (s_film_made || s_film_want)) {
+        GLuint f = film_texture(addr, tw, th, wrap);
+        if (f) { *w = (int)tw; *h = (int)th; return f; }
+    }
     tex_entry *e = (tex_entry *)get_texture(map);
     if (!e) return 0;
     *w = (int)e->w; *h = (int)e->h;
@@ -790,7 +896,7 @@ static void gl_selftest(void) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     glViewport(0, 0, W, H);
-    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     /* two quads: left half index 5, right half index 40 (pos xyzw + 4 index bytes) */
     struct { float p[4]; uint8_t i[4]; } v[12];
@@ -906,16 +1012,18 @@ int gx_gl_init(void) {
     glGenRenderbuffers(1, &s_efb_depth);
     glBindRenderbuffer(GL_RENDERBUFFER, s_efb_depth);
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
-    int d24 = ext && strstr(ext, "GL_OES_depth24");
+    int d24 = ext && strstr(ext, "GL_OES_packed_depth_stencil");
 #ifdef __vita__
     d24 = 1;
 #endif
-    glRenderbufferStorage(GL_RENDERBUFFER, d24 ? GL_DEPTH_COMPONENT24_OES : GL_DEPTH_COMPONENT16, s_glw, s_glh);
+    glRenderbufferStorage(GL_RENDERBUFFER, d24 ? GL_DEPTH24_STENCIL8_OES : GL_DEPTH_COMPONENT16, s_glw, s_glh);   /* (the stencil: shadow_op) */
     glGenFramebuffers(1, &s_efb_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, s_efb_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_efb_tex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_efb_depth);
-#ifdef __vita__
+#ifndef __vita__
+    if (d24) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_efb_depth);
+#else
     /* Keep the EFB's depth across scenes. vitaGL ends the scene at every switch
      * to another framebuffer (each EFB copy) and by default neither stores the
      * depth buffer nor loads it back. A copy in the middle of a frame (the
@@ -930,7 +1038,8 @@ int gx_gl_init(void) {
     glViewport(0, 0, s_glw, s_glh);
     glClearColor(0, 0, 0, 1);
     glClearDepthf(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClearStencil(31);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     glGenBuffers(1, &s_vbo);
     glGenBuffers(1, &s_quad_vbo);
     s_blit_prog = gl_link(s_blit_vs, s_blit_fs, 0);
@@ -957,7 +1066,7 @@ static struct {
     int valid;
     GLuint prog, fbo, tex[8];
     int unit, vp_w, vp_h;
-    int zen, zfunc, zmask, blend, beq, bs, bd, cmask, cull, cullf, sc[4];
+    int zen, zfunc, zmask, blend, beq, bs, bd, cmask, cull, cullf, sc[4], sten, stfunc, stref, stop;
 } G;
 /* a Z texture's constant depth is set as the depth range (gl_state); kept out of
  * G, which is forgotten at every reset: clears must not inherit it (vitaGL draws
@@ -1021,24 +1130,17 @@ static void gls_blend(int on, GLenum eq, GLenum bs, GLenum bd) {
     if (G.bs != (int)bs || G.bd != (int)bd) { glBlendFunc(bs, bd); G.bs = (int)bs; G.bd = (int)bd; }
 }
 
-/* the current batch, for the shadow counter (above) */
-static GLint s_u_dsta = -1;
-static struct { int and_op, writes, constant, by_alpha, boxed; } s_ab;     /* boxed: only the AND was made since the last write */
-static int s_alpha_hi = 1, s_alpha_zero;                 /* some alpha may be over 127; all of it is 0 */
-static float s_alpha_box[4] = { -1, -1, 1, 1 };          /* where (x0, y0, x1, y1 on the screen, -1 to 1): after the AND, 0 outside */
-/* limit the current batch to that box */
-static void gl_alpha_scissor(void) {
-    if (G.sc[2] < 0) return;                             /* (the scissor set now isn't known) */
-    int b[4], c[4];
-    for (int k = 0; k < 4; k++) {
-        float v = (s_alpha_box[k] + 1.f) * 0.5f * (float)(k & 1 ? s_glh : s_glw);
-        b[k] = (int)v + (k < 2 ? -1 : 2);
-    }
-    for (int k = 0; k < 2; k++) {
-        int lo = b[k] > G.sc[k] ? b[k] : G.sc[k], hi = G.sc[k] + G.sc[k + 2] < b[k + 2] ? G.sc[k] + G.sc[k + 2] : b[k + 2];
-        c[k] = lo; c[k + 2] = hi > lo ? hi - lo : 0;
-    }
-    if (memcmp(c, G.sc, sizeof c)) { glScissor(c[0], c[1], c[2], c[3]); memcpy(G.sc, c, sizeof c); }
+static int s_sh_op;                                      /* the current batch: SH_... */
+static int s_alpha_fill = 255;                           /* the constant alpha last written to the whole screen */
+static void gls_stencil(int op, int dsta) {
+    int func = op == SH_DARKEN ? 1 : 0, ref = op == SH_DARKEN ? 32 : dsta >= 0 ? dsta >> 2 : 0;
+    int zp = op == SH_CONST ? 1 : op == SH_COUNT ? ((s_bp[0x41] >> 11) & 1 ? 3 : 2) : 0;
+    static const GLenum ops[4] = { GL_KEEP, GL_REPLACE, GL_INCR, GL_DECR };
+    int on = op == SH_CONST || op == SH_COUNT || op == SH_DARKEN;
+    gls_cap(GL_STENCIL_TEST, on, &G.sten);
+    if (!on) return;
+    if (G.stfunc != func || G.stref != ref) { glStencilFunc(func ? GL_LEQUAL : GL_ALWAYS, ref, 0xFF); G.stfunc = func; G.stref = ref; }
+    if (G.stop != zp) { glStencilOp(GL_KEEP, GL_KEEP, ops[zp]); G.stop = zp; }
 }
 
 static void gl_state(void) {
@@ -1065,15 +1167,14 @@ static void gl_state(void) {
     static const GLenum sf[8] = { GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
     static const GLenum df[8] = { GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA };
     int on = 1; GLenum eq = GL_FUNC_ADD, bs = GL_ONE, bd = GL_ZERO;
-    s_ab.and_op = alpha_and_op();
-    if (dsta >= 0 && !cupd) blend = logic = 0;            /* only the constant is written */
-    else if (dsta >= 0 && blend) {                        /* (the shader's one alpha can't be both the constant and a factor) */
-        static int warned;
-        if (!warned++) host_log("GL: blending with a constant alpha: the alpha is not written");
-        aupd = 0; dsta = -1;
-    }
-    s_ab.writes = aupd; s_ab.constant = dsta;
-    s_ab.by_alpha = blend && !sub && !aupd && srcf == 6 && dstf == 7;
+    s_sh_op = shadow_op();
+    gls_stencil(s_sh_op, dsta);
+    if (s_sh_op == SH_AND) s_sh_anded = 1;
+    else if (s_sh_op == SH_CONST || s_sh_op == SH_COUNT) s_sh_anded = 0;
+    if (dsta >= 0 && !cupd) { blend = logic = 0; s_alpha_fill = dsta; }     /* only the constant is written: the game does it for the whole screen */
+    else if (dsta >= 0 && blend) aupd = 0;                /* (the shader's one alpha can't be both the constant and a factor: only the stencil gets it) */
+    if (s_sh_op == SH_COUNT || s_sh_op == SH_AND) cupd = aupd = blend = logic = 0;
+    if (s_sh_op == SH_DARKEN) { srcf = 4; dstf = 5; }     /* by the shader's alpha */
     if (blend && sub) { eq = GL_FUNC_REVERSE_SUBTRACT; bs = GL_ONE; bd = GL_ONE; }
     else if (blend) {
         bs = sf[srcf]; bd = df[dstf];
@@ -1286,23 +1387,24 @@ static void gl_raw_attribs(int fl, GLsizei st) {
     }
 }
 
-/* AND of the alpha with 128, for which OpenGL ES has nothing: subtract the 31 steps
- * that don't reach it, double what is left until even one step is 255, and halve
- * that. Cheap when no shadow was drawn: nothing is over 127 then. */
-static void gl_alpha_and(int src, GLsizei n, const void *ind) {   /* src: the quad's alpha */
-    #define PASS(on, eq, bs, bd, a) do { gls_blend(on, eq, bs, bd); glUniform1f(s_u_dsta, (a) / 255.f); \
-        glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_SHORT, ind); gx_draw_calls++; } while (0)
-    static int warned;
-    if (src != 128) { if (!warned++) host_log("GL: alpha AND %d is not supported", src); return; }
-    if (!s_alpha_hi) { PASS(0, GL_FUNC_ADD, GL_ONE, GL_ZERO, 0); s_alpha_zero = 1; }
-    else {
-        PASS(1, GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, 124);        /* everywhere; the rest only around the shadows */
-        gl_alpha_scissor();
-        for (int i = 0; i < 6; i++) PASS(1, GL_FUNC_ADD, GL_DST_ALPHA, GL_ONE, 255);
-        PASS(1, GL_FUNC_ADD, GL_ZERO, GL_SRC_ALPHA, 128);
-        s_alpha_zero = 0; s_ab.boxed = 1;
+/* the current batch's draw call */
+static void gl_draw_batch(GLsizei n, const void *ind) {
+    if (s_sh_op == SH_AND) return;                       /* made when the shadows are darkened */
+#ifdef __vita__
+    extern SceGxmContext *gxm_context;                   /* (vitaGL's) */
+    int noshade = s_sh_op == SH_COUNT && (s_bp[0xF3] >> 16 & 0x3F) == 0x3F;      /* no colour, no alpha test: the pixel shader needn't run */
+    if (noshade) {
+        sceGxmSetFrontFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_DISABLED);
+        sceGxmSetBackFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_DISABLED);
     }
-    #undef PASS
+#endif
+    glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_SHORT, ind);
+#ifdef __vita__
+    if (noshade) {
+        sceGxmSetFrontFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+        sceGxmSetBackFragmentProgramEnable(gxm_context, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    }
+#endif
 }
 static void gl_flush_raw(void) {
     uint64_t t0 = host_time_us();
@@ -1322,9 +1424,7 @@ static void gl_flush_raw(void) {
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)s_xi_n * 2, s_xi, GL_STREAM_DRAW);
     } else glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     gl_raw_attribs(s_xf_fattr, st);
-    if (s_ab.writes && s_ab.constant != 0) { s_alpha_hi = 1; s_alpha_zero = 0; s_ab.boxed = 0; s_alpha_box[0] = s_alpha_box[1] = -1; s_alpha_box[2] = s_alpha_box[3] = 1; }   /* (no screen positions here to see what is covered) */
-    if (s_ab.and_op) gl_alpha_and(128, s_xi_n, s_xf_cidx ? (const void *)s_xi : (const void *)0);
-    else glDrawElements(GL_TRIANGLES, s_xi_n, GL_UNSIGNED_SHORT, s_xf_cidx ? (const void *)s_xi : (const void *)0);
+    gl_draw_batch(s_xi_n, s_xf_cidx ? (const void *)s_xi : (const void *)0);
     gx_draw_calls++;
     s_attr_base = NULL;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -1341,32 +1441,6 @@ static void gl_flush(void) {
     gl_flush_body();
     gx_phase = ph;
 }
-/* a batch wrote alpha: what is known about it now */
-static void gl_alpha_written(int st) {
-    int c = s_ab.constant, high = c < 0 || c > 127;
-    if (c) s_alpha_zero = 0;
-    if (!high && s_glv_n != 4) return;
-    float b[4] = { 1, 1, -1, -1 };                       /* the part of the screen it covers */
-    for (int i = 0; i < s_glv_n; i++) {
-        float q[4]; memcpy(q, s_glv + (size_t)i * (size_t)st, 16);
-        if (q[3] <= 1e-3f) { b[0] = b[1] = -1; b[2] = b[3] = 1; break; }     /* reaches behind the camera */
-        float w = 1.f / q[3], x = q[0] * w, y = q[1] * w;
-        if (x < b[0]) b[0] = x;
-        if (y < b[1]) b[1] = y;
-        if (x > b[2]) b[2] = x;
-        if (y > b[3]) b[3] = y;
-    }
-    for (int k = 0; k < 4; k++) b[k] = b[k] < -1 ? -1 : b[k] > 1 ? 1 : b[k];
-    if (high) {
-        for (int k = 0; k < 2; k++) {
-            if (!s_alpha_hi || b[k] < s_alpha_box[k]) s_alpha_box[k] = b[k];
-            if (!s_alpha_hi || b[k + 2] > s_alpha_box[k + 2]) s_alpha_box[k + 2] = b[k + 2];
-        }
-        s_alpha_hi = 1;
-    } else if (b[0] <= -0.99f && b[1] <= -0.99f && b[2] >= 0.99f && b[3] >= 0.99f) { s_alpha_hi = 0; s_alpha_zero = c == 0; }   /* the whole screen */
-    s_ab.boxed = 0;
-}
-
 static void gl_flush_body(void) {
     if (s_xv_n > 0 && s_xi_n > 0) gl_flush_raw();
     s_xv_n = 0; s_xi_n = 0;
@@ -1411,12 +1485,7 @@ static void gl_flush_body(void) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ibo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)s_gli_n * 2, s_gli, GL_STREAM_DRAW);
     }
-    if (s_ab.and_op) gl_alpha_and(s_glv[19], s_gli_n, (void *)0);
-    else if (!(s_ab.by_alpha && s_alpha_zero)) {         /* (blending by an alpha of 0 changes nothing) */
-        if (s_ab.by_alpha && s_ab.boxed) gl_alpha_scissor();
-        glDrawElements(GL_TRIANGLES, s_gli_n, GL_UNSIGNED_SHORT, (void *)0);
-    }
-    if (s_ab.writes && !s_ab.and_op) gl_alpha_written(st);
+    gl_draw_batch(s_gli_n, (void *)0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 #ifdef __vita__
     if (ring) {                                         /* the data stays where it is: move the heads past it */
@@ -1527,8 +1596,7 @@ static void gl_tev_uniforms(tev_prog *p) {
     if (p->u_reg != -1) glUniform4fv(p->u_reg, 4, reg);
     if (p->u_k != -1) glUniform4fv(p->u_k, 4, k);
     if (p->u_aref != -1) glUniform2f(p->u_aref, (float)(s_bp[0xF3] & 255), (float)((s_bp[0xF3] >> 8) & 255));
-    s_u_dsta = p->u_dsta;
-    if (p->u_dsta != -1) glUniform1f(p->u_dsta, dst_alpha_const() / 255.f);
+    if (p->u_dsta != -1) glUniform1f(p->u_dsta, (float)shadow_alpha() / 255.f);
     if (p->u_fog != -1) {
         uint32_t ab = ((s_bp[0xEE] >> 19) & 1) << 31 | ((s_bp[0xEE] >> 11) & 0xFF) << 23 | (s_bp[0xEE] & 0x7FF) << 12;
         uint32_t cb = ((s_bp[0xF1] >> 19) & 1) << 31 | ((s_bp[0xF1] >> 11) & 0xFF) << 23 | (s_bp[0xF1] & 0x7FF) << 12;
@@ -1596,7 +1664,7 @@ static void gl_xf_check(void) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[out], 0);
         glViewport(0, 0, W, H);
-        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
         int cidx = 0;
@@ -1683,7 +1751,7 @@ static void gl_xf_check(void) {
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
             glViewport(0, 0, W, H);
-            glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
             glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
             glUseProgram(ps->prog); gl_tev_uniforms(ps); ps->xf_gen = 0; gl_upload_xf(ps);
             glBindBuffer(GL_ARRAY_BUFFER, 0); s_attr_base = s_xv;
@@ -2000,7 +2068,7 @@ static void gl_quad(GLuint tex, float u0, float v0, float u1, float v1, int mode
     glUniform1f(s_blit_u_mode, (float)mode);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glBindBuffer(GL_ARRAY_BUFFER, s_quad_vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STREAM_DRAW);
@@ -2034,13 +2102,17 @@ static void gl_clear_rect(int x0, int y0, int w, int h) {
         bits |= GL_COLOR_BUFFER_BIT;
     }
     if (zupd) { glDepthMask(GL_TRUE); bits |= GL_DEPTH_BUFFER_BIT; }
-    if (bits) glClear(bits);
-    if (aupd) {
-        int v = (int)((ar >> 8) & 255);
-        if (v) s_alpha_zero = 0;
-        if (v > 127) { s_alpha_hi = 1; s_alpha_box[0] = s_alpha_box[1] = -1; s_alpha_box[2] = s_alpha_box[3] = 1; }
-        s_ab.boxed = 0;
+    if (aupd && efb_has_alpha()) {                       /* the shadow counter, too */
+        glClearStencil((GLint)((ar >> 10) & 63)); glStencilMask(0xFF); bits |= GL_STENCIL_BUFFER_BIT;
+        s_sh_anded = 0;
     }
+#ifdef __vita__
+    /* vitaGL's clear writes all four channels, whatever the colour mask says: with only
+     * the colour enabled it also wiped the alpha (and with it, all shadows) */
+    if (cupd && !aupd) glClearColor((ar & 255) / 255.f, ((gb >> 8) & 255) / 255.f, (gb & 255) / 255.f, (float)s_alpha_fill / 255.f);
+    if (!cupd) bits &= ~(GLbitfield)GL_COLOR_BUFFER_BIT;
+#endif
+    if (bits) glClear(bits);
 }
 
 /* Framebuffers for EFB copies, one per target size. With a single framebuffer
@@ -2334,7 +2406,7 @@ static void gl_present_texture(GLuint tex, int w, int h) {
     if (sw <= 0 || sh <= 0) return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, sw, sh);
-    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);

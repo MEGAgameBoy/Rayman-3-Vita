@@ -422,6 +422,23 @@ static void patch_apply(void) {
         if (n) host_log("patch: %d words held (R3V_PATCH)", n);
     }
     for (int i = 0; i < n; i++) MW32(a[i], v[i]);
+    /* R3V_GOTO=frame:Name[,frame:Name...] (tests): from that frame on, once, ask the
+     * engine for another level (engine mode 6, "change level", and the next level's name) */
+    static const char *g; static int g_init;
+    if (!g_init) { g_init = 1; g = getenv("R3V_GOTO"); }
+    if (g && *g) {
+        extern uint32_t gx_frame_count;
+        const char *c = strchr(g, ':');
+        if (!c) { g = NULL; return; }
+        if ((int)gx_frame_count >= atoi(g) && MR8(0x803E712Cu) == 9) {
+            int k = 0;
+            for (c++; *c && *c != ',' && k < 29; c++, k++) MW8(0x803E714Bu + (uint32_t)k, (uint8_t)*c);
+            for (; k < 30; k++) MW8(0x803E714Bu + (uint32_t)k, 0);
+            MW8(0x803E712Cu, 6);
+            host_log("level: %s", g);
+            g = *c == ',' ? c + 1 : NULL;
+        }
+    }
 }
 
 static void ws_apply(void) {
