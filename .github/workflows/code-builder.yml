@@ -35,6 +35,7 @@ jobs:
           - { os: ubuntu-latest, python: '3.11' }
           - { os: macos-latest, python: '3.13' }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,3 +46,22 @@ jobs:
           name: Rayman3Vita_code_builder
       - name: Run it like a player would
         run: python tests/codebuilder/test_builder.py Rayman3Vita_code_builder.py
+
+  # The Python from the Microsoft Store: what it writes in AppData, the programs it starts don't see
+  store-python:
+    needs: pack
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Rayman3Vita_code_builder
+      - name: Install Python 3.13 from the Store
+        shell: pwsh
+        run: winget install --id 9PNRBTZXMB4Z --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+      - name: Run it like a player would
+        shell: pwsh
+        run: |
+          & "$env:LOCALAPPDATA\Microsoft\WindowsApps\python3.13.exe" tests/codebuilder/test_builder.py Rayman3Vita_code_builder.py
+          exit $LASTEXITCODE

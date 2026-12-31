@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Rayman 3 Vita: makes the game code file (r3v_code.bin) from YOUR disc image.
 
-    1. Put this file in the same folder as your Rayman 3 disc image (.iso).
-    2. Double-click it. On Linux, in a terminal:  python3 <this file>
+    1. Double-click this file. On Linux, in a terminal:  python3 <this file>
+    2. Choose your Rayman 3 disc image (.iso) in the window that opens.
     3. Wait. r3v_code.bin appears next to the disc image.
     4. Copy r3v_code.bin to ux0:data/r3vita/ on your Vita.
 
-If the disc image is somewhere else, a window asks where it is. You can also
-give it on the command line:  python3 <this file> "path to the game.iso"
+You can also give the disc image on the command line:
+    python3 <this file> "path to the game.iso"
 
-It reads the game's code from your disc image (Rayman 3, GameCube, European
-version, GRHP41), turns it into C and compiles that for the Vita's CPU. The game
-then starts faster and runs faster than when the Vita translates it at start-up.
+It opens only the disc image you choose (Rayman 3, GameCube, European version,
+GRHP41), and doesn't look for others. It takes the game's code from it, turns it into C
+and compiles that for the Vita's CPU, all on this computer. The game then starts
+faster and runs faster than when the Vita translates it at start-up.
 
 Needs Python 3.11 or newer. The first time, it downloads an ARM compiler (the Arm
 GNU Toolchain, from developer.arm.com) into its own folder; nothing is installed
@@ -28,8 +29,8 @@ Options:
   --no-pause        don't wait for Enter at the end
   --clean           delete the builder's folder (compiler and work files) and stop
 
-The builder's folder: %LOCALAPPDATA%\\Rayman3Vita on Windows,
-~/.cache/rayman3vita on Linux and macOS.
+The builder's folder: Rayman3Vita_builder in your user folder on Windows
+(C:\\Users\\you), ~/.cache/rayman3vita on Linux and macOS.
 """
 
 import os
@@ -112,12 +113,61 @@ def base_dir():
     if not WINDOWS:
         base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         return os.path.join(base, "rayman3vita")
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    # GCC for Windows can't always open paths with letters outside the PC's own
-    # alphabet (a user folder with an accent in its name, say)
-    if not base.isascii():
-        base = os.environ.get("PROGRAMDATA") or "C:\\ProgramData"
-    return os.path.join(base, "Rayman3Vita")
+    if not base_dir.chosen:
+        # Not in AppData: what the Microsoft Store's Python writes there goes to a private
+        # folder instead, and the programs it starts (the compiler) don't see it.
+        # GCC for Windows can't always open paths with letters outside the PC's own
+        # alphabet (a user folder with an accent in its name, say).
+        places = [os.path.join(os.path.expanduser("~"), "Rayman3Vita_builder"),
+                  os.path.join(os.environ.get("PROGRAMDATA") or "C:\\ProgramData", "Rayman3Vita_builder"),
+                  os.path.join((os.environ.get("SystemDrive") or "C:") + "\\", "Rayman3Vita_builder")]
+        places = [p for p in places if p.isascii()]
+        base_dir.chosen = next((p for p in places if other_programs_see(p)), places[-1])
+    return base_dir.chosen
+
+
+base_dir.chosen = None
+
+
+def other_programs_see(folder):
+    """Windows: can this write to the folder, and does a program started from here find the file?"""
+    p = os.path.join(folder, "test.txt")
+    word = "seen-%d" % os.getpid()
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(p, "w", encoding="ascii") as f:
+            f.write(word)
+        cmd = os.path.join(os.environ.get("SystemRoot") or "C:\\Windows", "System32", "cmd.exe")
+        seen = word in run([cmd, "/d", "/c", "type", p])[1]
+        os.remove(p)
+        return seen
+    except OSError:
+        return False
+
+
+def leave_old_folder():
+    """Before, the builder's folder was in AppData. Keeps the compiler package that was
+    downloaded there, and deletes the rest of what the builder had made in it."""
+    base = os.environ.get("LOCALAPPDATA")
+    old = os.path.join(base, "Rayman3Vita") if WINDOWS and base else ""
+    if not old or not os.path.isdir(old):
+        return
+    dl = os.path.join(old, "downloads")
+    if os.path.isdir(dl):
+        new = os.path.join(base_dir(), "downloads")
+        os.makedirs(new, exist_ok=True)
+        for n in os.listdir(dl):
+            if n.startswith("arm-gnu-toolchain-") and n.endswith(".zip") and not os.path.exists(os.path.join(new, n)):
+                try:
+                    shutil.move(os.path.join(dl, n), os.path.join(new, n))
+                except OSError:
+                    pass
+    for n in ("downloads", "toolchain", "tools", "work", "test"):
+        remove_tree(os.path.join(old, n))
+    try:
+        os.rmdir(old)                        # only when nothing else is in it
+    except OSError:
+        pass
 
 
 def run(cmd, **kw):
@@ -178,28 +228,6 @@ def iso_problem(path):
     return "it isn't a GameCube disc image, or it is damaged."
 
 
-def isos_in(folder):
-    good, bad = [], []
-    try:
-        names = sorted(os.listdir(folder))
-    except OSError:
-        return good, bad
-    for n in names:
-        if n.lower().endswith((".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wbfs", ".wia")):
-            p = os.path.join(folder, n)
-            if os.path.isfile(p):
-                why = iso_problem(p)
-                if why:
-                    bad.append((n, why))
-                else:
-                    good.append(p)
-    return good, bad
-
-
-def looks_like_rayman(name, why):
-    return "ray" in name.lower() or "Rayman 3" in why
-
-
 def ask_for_iso():
     """A file window; without one (no tkinter, no display), a question in the terminal."""
     try:
@@ -217,7 +245,7 @@ def ask_for_iso():
         while True:
             if root:
                 say("Choose your Rayman 3 disc image in the window that just opened.")
-                p = filedialog.askopenfilename(parent=root, title="Choose your Rayman 3 disc image (.iso)",
+                p = filedialog.askopenfilename(parent=root, title="Choose your Rayman 3 disc image (.iso)", initialdir=HERE,
                                                filetypes=[("Disc images", "*.iso *.gcm"), ("All files", "*.*")])
             else:
                 say("Drag your Rayman 3 disc image (.iso) into this window, then press Enter:")
@@ -226,8 +254,7 @@ def ask_for_iso():
                 except EOFError:
                     p = ""
             if not p:
-                raise Stop("No disc image was chosen. Put this file in the same folder as your Rayman 3 .iso and "
-                           "start it again.")
+                raise Stop("No disc image was chosen. Start this again and choose your Rayman 3 .iso.")
             why = iso_problem(p)
             if not why:
                 return p
@@ -241,24 +268,17 @@ def ask_for_iso():
 
 
 def find_iso(arg):
-    if arg and not os.path.isdir(arg):
-        if not os.path.isfile(arg):
-            raise Stop("Can't find the disc image %s" % arg)
-        why = iso_problem(arg)
-        if why:
-            raise Stop("%s can't be used: %s" % (os.path.basename(arg), why))
-        return os.path.abspath(arg)
-    folders = [arg] if arg else [HERE] + ([os.getcwd()] if os.path.abspath(os.getcwd()) != HERE else [])
-    for d in folders:
-        good, bad = isos_in(d)
-        if good:
-            return os.path.abspath(good[0])
-        # the reason for the files that could be meant; not a list of the player's other games
-        for n, why in bad:
-            if looks_like_rayman(n, why):
-                say("%s can't be used: %s" % (n, why))
-                say()
-    return os.path.abspath(ask_for_iso())
+    """The disc image given on the command line (or dropped on this file), else the one the
+    player chooses. Never looks for one."""
+    if not arg:
+        return os.path.abspath(ask_for_iso())
+    if not os.path.isfile(arg):
+        raise Stop("%s is a folder. Give the disc image itself (.iso)." % arg if os.path.isdir(arg) else
+                   "Can't find the disc image %s" % arg)
+    why = iso_problem(arg)
+    if why:
+        raise Stop("%s can't be used: %s" % (os.path.basename(arg), why))
+    return os.path.abspath(arg)
 
 
 # --------------------------------------------------------------- the compiler
@@ -633,6 +653,7 @@ def build(iso, out, cc_arg, jobs, work, keep, test_disc):
     setup_root()
 
     say("Step 1 of 5: the ARM compiler")
+    leave_old_folder()
     cc, machine = find_compiler(cc_arg, test_disc) or install_toolchain()
     say("  using %s" % cc)
 
@@ -694,7 +715,8 @@ def save_log():
         p = os.path.join(d, "Rayman3Vita_builder_log.txt")
         try:
             with open(p, "w", encoding="utf-8") as f:
-                f.write("%s, Python %s\n\n%s\n" % (platform.platform(), platform.python_version(), text))
+                f.write("%s, Python %s (%s)\n\n%s\n" % (platform.platform(), platform.python_version(),
+                                                        sys.executable.replace(home, "~"), text))
             return p
         except OSError:
             pass
@@ -731,6 +753,7 @@ def main():
             raise Stop("This needs Python 3.11 or newer, and this is Python %s.\nGet the newest one from "
                        "https://www.python.org/downloads/ and start this again." % platform.python_version())
         if flags["--clean"]:
+            leave_old_folder()
             say("Deleted %s" % base_dir() if remove_tree(base_dir()) else "Couldn't delete all of %s" % base_dir())
         elif flags["--check"]:
             setup_root()

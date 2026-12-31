@@ -1640,8 +1640,8 @@ with `R3V_REG_STATS=1` should show what it is.
 
 `r3v_code.bin` used to need WSL on Windows, which stopped people (issues 1 and 3). The
 builder is now one Python file, `Rayman3Vita_code_builder.py`: `build_code.py` with the
-tools it needs inside (`tools/pack_code_builder.py`). Double-clicked, it takes the disc
-image from its own folder or asks for it, checks it (the same reasons as the start-up
+tools it needs inside (`tools/pack_code_builder.py`). Double-clicked, it asks for the
+disc image (it used to look in its own folder first), checks it (the same reasons as the start-up
 screen: other version, compressed, NKit), downloads the Arm GNU Toolchain once (SHA-256
 checked against the values in the script), and compiles. After a failure it leaves
 `Rayman3Vita_builder_log.txt`.
@@ -1653,6 +1653,15 @@ first Python builder expected one and could not have worked on Windows. The work
 systems make the same file, byte for byte.
 
 `build_code_windows.bat` is gone.
+
+**The Microsoft Store's Python.** On a player's PC the downloaded compiler stopped with
+`cannot execute 'cc1': CreateProcess: No such file or directory`. What that Python writes in
+AppData goes to a private folder (`AppData\Local\Packages\...\LocalCache`), and the programs
+it starts don't see it: Python found gcc, gcc didn't find the rest of itself. The builder's
+folder is now `Rayman3Vita_builder` in the user folder, after a check that another program
+sees a file written there; a package already downloaded to the old place is kept, and the rest
+of the old folder is deleted. The workflow has a job with the Store's Python 3.13, which gave
+the same error before and passes now.
 
 ## Shadows, brightness and the film decoder
 

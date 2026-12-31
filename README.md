@@ -92,10 +92,9 @@ own disc. Make it once (and again after each update of the VPK):
    has a box *Add python.exe to PATH*, tick it. On Linux it's usually there already
    (version 3.11 or newer is needed).
 2. **Download `Rayman3Vita_code_builder.py`** from the
-   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest) and put it in
-   the same folder as your `.iso`.
-3. **Double-click it.** It finds the `.iso` by itself (if it's somewhere else, a window
-   asks you where). On Linux: `python3 Rayman3Vita_code_builder.py`.
+   [latest release](https://github.com/MEGAgameBoy/Rayman-3-Vita/releases/latest).
+3. **Double-click it**, and choose your `.iso` in the window that opens. It uses only the
+   file you choose. On Linux: `python3 Rayman3Vita_code_builder.py`.
    - The first time, it downloads an ARM compiler (130 to 300 MB) into its own folder.
      Nothing else is installed on your PC.
    - It takes about 5 to 15 minutes. Leave the window open until it says **DONE**.
@@ -105,7 +104,7 @@ own disc. Make it once (and again after each update of the VPK):
 If the file opens in a text editor instead of running, right-click it, *Open with*,
 *Python*. If the builder stops, it says why and what to do.
 
-You can delete the builder's folder afterwards (`%LOCALAPPDATA%\Rayman3Vita`, or
+You can delete the builder's folder afterwards (`Rayman3Vita_builder` in your user folder, or
 `~/.cache/rayman3vita` on Linux); it would then download the compiler again next time.
 
 *Check:* the game doesn't show a warning about the game code file at start-up.

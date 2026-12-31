@@ -25,6 +25,21 @@ def run(folder, builder, *args):
     return r.returncode, r.stdout
 
 
+# Plays the file window: the answers are given on the command line, one for each time it opens
+WINDOW = """import runpy, sys, types
+n = sys.argv.index("--")
+answers, sys.argv = sys.argv[1:n], sys.argv[n + 1:]
+class Tk:
+    withdraw = destroy = attributes = lambda self, *a: None
+tk, fd, mb = (types.ModuleType(m) for m in ("tkinter", "tkinter.filedialog", "tkinter.messagebox"))
+tk.Tk, tk.TclError, tk.filedialog, tk.messagebox = Tk, RuntimeError, fd, mb
+fd.askopenfilename = lambda **k: answers.pop(0) if answers else ""
+mb.showwarning = lambda title, text, **k: print("[window] " + text)
+sys.modules.update({m.__name__: m for m in (tk, fd, mb)})
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 def main():
     builder, local = os.path.abspath(sys.argv[1]), "--local" in sys.argv
     name = os.path.basename(builder)
@@ -50,10 +65,17 @@ def main():
     p = os.path.join(folder, "Rayman 3 - Hoodlum Havoc (Europe).iso")
     disc(p)
     disc(os.path.join(folder, "Another.iso"), "usa")
-    # 2. double-click: no arguments, finds the disc image by itself, downloads the compiler, builds
-    code, text = run(folder, name, "--test-disc", "--no-pause", *cc)
+    # 2. double-click: no arguments. It asks for the disc image, and says nothing about the ones next to it
+    with open(os.path.join(folder, "window.py"), "w", encoding="utf-8") as f:
+        f.write(WINDOW)
+    start = [os.path.join(folder, name), "--test-disc", "--no-pause", *cc]
+    code, text = run(folder, "window.py", "--", *start)                    # the window is closed
+    assert code == 1 and "No disc image was chosen" in text and "Another.iso" not in text and "Hoodlum" not in text
+    # a wrong one is chosen first, then the right one: downloads the compiler, builds
+    code, text = run(folder, "window.py", os.path.join(top, "pc.iso"), p, "--", *start)
     made = os.path.join(folder, "r3v_code.bin")
     assert code == 0 and os.path.getsize(made) > 1000
+    assert "[window] pc.iso can't be used" in text and "Another.iso" not in text
     if not local:
         assert "Getting the ARM compiler" in text
     first = open(made, "rb").read()
@@ -76,7 +98,7 @@ def main():
                     "sys.argv = sys.argv[1:]\n"
                     "runpy.run_path(sys.argv[0], run_name='__main__')\n")
         os.remove(made)
-        code, text = run(folder, "blind.py", os.path.join(folder, name), "--test-disc", "--no-pause")
+        code, text = run(folder, "blind.py", os.path.join(folder, name), p, "--test-disc", "--no-pause")
         assert code == 0 and "CERTIFICATE_VERIFY_FAILED" in text and "own download program" in text
         assert open(made, "rb").read() == first
         # each of those programs by itself, on a small file
