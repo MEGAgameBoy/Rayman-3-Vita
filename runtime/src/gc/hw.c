@@ -744,6 +744,9 @@ static void io_main(void *arg) {
     for (;;) {
         host_sema_wait(s_io_wake);
         if (__atomic_load_n(&s_io_di_req, __ATOMIC_ACQUIRE)) {
+            static int delay = -1;               /* R3V_DISC_DELAY=ms: a slow disc (tests; the Vita's memory card takes 2-20 ms, at times far more) */
+            if (delay < 0) delay = getenv("R3V_DISC_DELAY") ? atoi(getenv("R3V_DISC_DELAY")) : 0;
+            if (delay) host_sleep_us((uint32_t)delay * 1000);
             uint64_t t0 = host_time_us();
             if (!gc_disc_read(s_io_di.off, gk_mem + s_io_di.mar, s_io_di.len))
                 host_log("DI: read failed off=%llx len=%x", (unsigned long long)s_io_di.off, (unsigned)s_io_di.len);

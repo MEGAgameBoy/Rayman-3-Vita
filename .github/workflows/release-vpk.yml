@@ -35,6 +35,15 @@ jobs:
       - name: Build the VPK
         run: bash scripts/build_release_vpk.sh build-release
 
+      - name: The guest threads' setjmp keeps every register
+        run: |
+          sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
+          bash tests/setjmp/run.sh
+          elf=$(find build-release -name r3vita -type f | head -1)
+          $HOME/vitasdk/bin/arm-vita-eabi-objdump -d --disassemble=r3v_setjmp --disassemble=r3v_longjmp "$elf" | tee jmp.txt
+          grep -q 'vstmia.*{d8-d15}' jmp.txt
+          if $HOME/vitasdk/bin/arm-vita-eabi-nm "$elf" | grep -E ' T (setjmp|longjmp)$'; then echo "the C library's setjmp is in the program"; exit 1; fi
+
       - name: Check the game code file build (made-up code from tests/codefile, nothing from the game)
         run: |
           export VITASDK=$HOME/vitasdk PATH=$HOME/vitasdk/bin:$PATH

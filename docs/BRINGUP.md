@@ -1705,3 +1705,28 @@ half made: the brightness side keeps a copy of those samples at the right moment
 **Older code files get new hooks.** A code file made before one of these hooks existed
 calls the recompiled function. `xl_module.c` now points those calls at the host version
 (functions hooked with their original at hand), so `r3v_code.bin` need not be made again.
+
+## A crash right after the first film: setjmp and d8-d15
+
+A code file made by the Python builder stopped the game on a Vita after the first film:
+`unresolved call to 01000000 (lr=80192490)`. 0x01000000 is the word at guest address 8: a
+virtual call through an object pointer that had become garbage. The function (0x8019240C) had
+just loaded a file, so its thread had slept and been resumed.
+
+The guest threads (`threads.c`) resume with `longjmp`. The Vita's C library (newlib) saves only the
+core registers in `setjmp`, but the ARM calling convention has d8-d15 kept across calls as
+well. After an interrupt or a thread switch they held what the abandoned functions had left. Old
+compilers put only floating-point values there; from GCC 12 on, -O2 also keeps pairs of integers
+in them, here the function's `this` pointer. The builder's compiler is GCC 14.2; earlier
+code files that worked came from GCC 10. The emulated tests never failed because glibc's `setjmp` does
+save d8-d15.
+
+With a `setjmp` like newlib's in the emulated build, the same code file stops at the same
+place, and about a third of the 12000 switches before that would have lost one of these
+registers. The runtime now has its own pair, `r3v_setjmp` and `r3v_longjmp`
+(`runtime/include/r3v_setjmp.h`), and gives the first to the code file under the name `setjmp`,
+so existing files work without being made again. `tests/setjmp/run.sh` checks every register.
+Floating-point values of the game could be lost the same way with any compiler, so small
+oddities in movement may have had this cause too.
+
+`R3V_DISC_DELAY=ms` makes disc reads slow in the tests, as the Vita's memory card is.

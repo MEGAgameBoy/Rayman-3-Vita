@@ -73,7 +73,8 @@ else()
   add_library(r3v_gen STATIC ${R3V_GEN_SOURCES})
   target_include_directories(r3v_gen PUBLIC runtime/include ${R3V_GEN})
   set(R3V_GEN_OPT "-O2" CACHE STRING "optimisation level for the generated code")
-  target_compile_options(r3v_gen PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing)
+  # the thread savepoints in it go with the runtime's own longjmp
+  target_compile_options(r3v_gen PRIVATE ${R3V_GEN_OPT} -w -fno-strict-aliasing "SHELL:-include setjmp.h -include r3v_setjmp.h")
   set(R3V_GEN_LIB r3v_gen)
 endif()
 

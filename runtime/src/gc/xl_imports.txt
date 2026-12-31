@@ -48,8 +48,8 @@ hle_vid_mc_v
 hle_vid_pb_pic
 hle_vid_yuv2rgba
 # the C library and the compiler's helpers
-setjmp
-_setjmp weak
+setjmp =r3v_setjmp
+_setjmp =r3v_setjmp
 memcpy
 memset
 memmove

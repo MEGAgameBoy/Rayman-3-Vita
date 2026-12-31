@@ -38,6 +38,7 @@
  */
 #include "gc.h"
 #include <setjmp.h>
+#include "r3v_setjmp.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,13 +68,13 @@ typedef struct gthread {
     uint32_t start_ctx;
     uint32_t pending_ctx;
     int restart;                /* woken to start a new context from the top */
-    jmp_buf restart_jb;
+    r3v_jmp_buf restart_jb;
     int irq_depth;
-    jmp_buf *irq_jb[MAX_IRQ_DEPTH];
+    r3v_jmp_buf *irq_jb[MAX_IRQ_DEPTH];
     uint32_t irq_ctx[MAX_IRQ_DEPTH];
 } gthread;
 
-typedef struct { uint32_t ctx; gthread *owner; jmp_buf jb; int kind; int live; int depth; uint32_t sp; } record;
+typedef struct { uint32_t ctx; gthread *owner; r3v_jmp_buf jb; int kind; int live; int depth; uint32_t sp; } record;
 
 static gthread s_threads[MAX_THREADS];
 static int s_nthreads;
@@ -138,6 +139,15 @@ static void ctx_load(CPU *c, uint32_t ctx) {
 /* ---- thread switching */
 
 static void resume_self(void) __attribute__((noreturn));
+
+#if defined(__arm__)
+__attribute__((naked, noinline, used)) int r3v_setjmp(void *b) {
+    __asm__("mov ip, sp\n\tstmia r0!, {r4-r11, ip, lr}\n\tvstmia r0!, {d8-d15}\n\tmovs r0, #0\n\tbx lr");
+}
+__attribute__((naked, noinline, used)) void r3v_longjmp(void *b, int v) {
+    __asm__("ldmia r0!, {r4-r11, ip, lr}\n\tmov sp, ip\n\tvldmia r0!, {d8-d15}\n\tmovs r0, r1\n\tit eq\n\tmoveq r0, #1\n\tbx lr");
+}
+#endif
 
 #if defined(__vita__)
 #define GK_TLS_SET() ((void)0)                  /* no thread-local storage in Vita modules */

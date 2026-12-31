@@ -18,6 +18,7 @@
 #include "../../../xlate/ppc.h"
 #include "../../../xlate/xlate.h"
 #include <setjmp.h>
+#include "r3v_setjmp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -127,11 +128,7 @@ static void untranslated(CPU *c, uint32_t addr) {
     (void)c;
     host_fatal("The translator could not translate the game function at %08x.", (unsigned)addr);
 }
-#if defined(setjmp)
-#define XL_SETJMP_FN ((uint32_t)_setjmp)
-#else
-#define XL_SETJMP_FN ((uint32_t)setjmp)
-#endif
+#define XL_SETJMP_FN ((uint32_t)r3v_setjmp)
 
 /* ---- hooks: host versions of guest functions (config [hooks]) */
 void hle_OSLoadContext(CPU *restrict c);
